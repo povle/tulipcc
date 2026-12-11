@@ -767,7 +767,24 @@ extern bool cynthia_pot_scan_enabled(void);
 extern int cynthia_pots_init(int host, int clk, int rst, int cs, int sck, int mosi, int miso);
 extern void cynthia_pots_deinit(void);
 extern bool cynthia_pots_ready(void);
+extern bool cynthia_pots_start(void);
+extern void cynthia_pots_stop(void);
+extern bool cynthia_pots_running(void);
 extern int cynthia_pots_sweep(const uint8_t *addrs, int n, uint16_t *out0, uint16_t *out1, int settle_us, int mux_settle_us);
+extern uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns);
+extern void cynthia_pots_get_pot(int idx, uint16_t *raw0, uint16_t *raw1,
+                                 uint16_t *used0, uint16_t *used1,
+                                 int16_t *sd0, int16_t *sd1,
+                                 float *angle_deg, float *resid_deg,
+                                 uint32_t *pair_err, uint32_t *resyncs,
+                                 float *travel_deg, float *emit_deg);
+extern void cynthia_pots_get_stats(uint32_t *sweep_us, uint32_t *period_us,
+                                   uint32_t *sweep_count, uint32_t *glitches,
+                                   uint32_t *retries, bool *running, bool *paused);
+extern void cynthia_pots_set_config(float deadband_still, float deadband_move,
+                                    int mux_settle_us, int adc_settle_us,
+                                    int single_pot, int paused);
+extern void cynthia_pots_reset_travel(void);
 extern uint32_t cynthia_mic_record(uint32_t seconds);
 extern uint32_t cynthia_mic_len(void);
 extern const int16_t *cynthia_mic_ptr(void);
@@ -808,7 +825,35 @@ static inline bool cynthia_pot_scan_enabled(void) { return false; }
 static inline int cynthia_pots_init(int host, int clk, int rst, int cs, int sck, int mosi, int miso) { (void)host; (void)clk; (void)rst; (void)cs; (void)sck; (void)mosi; (void)miso; return -1; }
 static inline void cynthia_pots_deinit(void) {}
 static inline bool cynthia_pots_ready(void) { return false; }
+static inline bool cynthia_pots_start(void) { return false; }
+static inline void cynthia_pots_stop(void) {}
+static inline bool cynthia_pots_running(void) { return false; }
 static inline int cynthia_pots_sweep(const uint8_t *addrs, int n, uint16_t *out0, uint16_t *out1, int settle_us, int mux_settle_us) { (void)addrs; (void)n; (void)out0; (void)out1; (void)settle_us; (void)mux_settle_us; return -1; }
+static inline uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns) { (void)angles_01; (void)deltas_turns; return 0; }
+static inline void cynthia_pots_get_pot(int idx, uint16_t *raw0, uint16_t *raw1,
+                                        uint16_t *used0, uint16_t *used1,
+                                        int16_t *sd0, int16_t *sd1,
+                                        float *angle_deg, float *resid_deg,
+                                        uint32_t *pair_err, uint32_t *resyncs,
+                                        float *travel_deg, float *emit_deg) {
+    (void)idx;
+    *raw0 = *raw1 = *used0 = *used1 = 0; *sd0 = *sd1 = 0;
+    *angle_deg = *resid_deg = *travel_deg = *emit_deg = 0.0f;
+    *pair_err = *resyncs = 0;
+}
+static inline void cynthia_pots_get_stats(uint32_t *sweep_us, uint32_t *period_us,
+                                          uint32_t *sweep_count, uint32_t *glitches,
+                                          uint32_t *retries, bool *running, bool *paused) {
+    *sweep_us = *period_us = *sweep_count = *glitches = *retries = 0;
+    *running = false; *paused = false;
+}
+static inline void cynthia_pots_set_config(float deadband_still, float deadband_move,
+                                           int mux_settle_us, int adc_settle_us,
+                                           int single_pot, int paused) {
+    (void)deadband_still; (void)deadband_move; (void)mux_settle_us;
+    (void)adc_settle_us; (void)single_pot; (void)paused;
+}
+static inline void cynthia_pots_reset_travel(void) {}
 static inline uint32_t cynthia_mic_record(uint32_t seconds) { (void)seconds; return 0; }
 static inline uint32_t cynthia_mic_len(void) { return 0; }
 static inline const int16_t *cynthia_mic_ptr(void) { return NULL; }
@@ -971,6 +1016,103 @@ STATIC mp_obj_t tulip_cynthia_pots_sweep(size_t n_args, const mp_obj_t *args) {
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_pots_sweep_obj, 5, 5, tulip_cynthia_pots_sweep);
+
+STATIC mp_obj_t tulip_cynthia_pots_start(void) {
+    return mp_obj_new_bool(cynthia_pots_start());
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_start_obj, tulip_cynthia_pots_start);
+
+STATIC mp_obj_t tulip_cynthia_pots_stop(void) {
+    cynthia_pots_stop();
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_stop_obj, tulip_cynthia_pots_stop);
+
+// poll(angles_list, deltas_list) -> bitmask of pots with non-zero delta.
+// Atomically drains the Core-0 C background scanner's accumulated turns.
+STATIC mp_obj_t tulip_cynthia_pots_poll(mp_obj_t angles_obj, mp_obj_t deltas_obj) {
+    size_t na = 0, nd = 0;
+    mp_obj_t *ao, *do_;
+    float angles[16], deltas[16];
+
+    mp_obj_get_array(angles_obj, &na, &ao);
+    mp_obj_get_array(deltas_obj, &nd, &do_);
+    if (na < 16 || nd < 16) {
+        mp_raise_ValueError(MP_ERROR_TEXT("pots_poll: need two 16-item lists"));
+    }
+    uint32_t mask = cynthia_pots_poll(angles, deltas);
+    for (int i = 0; i < 16; i++) {
+        ao[i] = mp_obj_new_float(angles[i]);
+        do_[i] = mp_obj_new_float(deltas[i]);
+    }
+    return mp_obj_new_int_from_uint(mask);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_2(tulip_cynthia_pots_poll_obj, tulip_cynthia_pots_poll);
+
+STATIC mp_obj_t tulip_cynthia_pots_pot_info(mp_obj_t idx_obj) {
+    int idx = mp_obj_get_int(idx_obj);
+    if (idx < 0 || idx >= 16) {
+        mp_raise_ValueError(MP_ERROR_TEXT("pots_pot_info: idx must be 0..15"));
+    }
+    uint16_t raw0, raw1, used0, used1;
+    int16_t sd0, sd1;
+    float ang, resid, travel, emit;
+    uint32_t perr, resyncs;
+    cynthia_pots_get_pot(idx, &raw0, &raw1, &used0, &used1, &sd0, &sd1,
+                         &ang, &resid, &perr, &resyncs, &travel, &emit);
+    mp_obj_t items[12] = {
+        mp_obj_new_int(raw0),
+        mp_obj_new_int(raw1),
+        mp_obj_new_int(used0),
+        mp_obj_new_int(used1),
+        mp_obj_new_int(sd0),
+        mp_obj_new_int(sd1),
+        mp_obj_new_float(ang),
+        mp_obj_new_float(resid),
+        mp_obj_new_int_from_uint(perr),
+        mp_obj_new_int_from_uint(resyncs),
+        mp_obj_new_float(travel),
+        mp_obj_new_float(emit),
+    };
+    return mp_obj_new_tuple(12, items);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(tulip_cynthia_pots_pot_info_obj, tulip_cynthia_pots_pot_info);
+
+STATIC mp_obj_t tulip_cynthia_pots_stats(void) {
+    uint32_t sweep_us, period_us, count, glitches, retries;
+    bool running, paused;
+    cynthia_pots_get_stats(&sweep_us, &period_us, &count, &glitches, &retries,
+                           &running, &paused);
+    mp_obj_t items[7] = {
+        mp_obj_new_int_from_uint(sweep_us),
+        mp_obj_new_int_from_uint(period_us),
+        mp_obj_new_int_from_uint(count),
+        mp_obj_new_int_from_uint(glitches),
+        mp_obj_new_int_from_uint(retries),
+        mp_obj_new_bool(running),
+        mp_obj_new_bool(paused),
+    };
+    return mp_obj_new_tuple(7, items);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_stats_obj, tulip_cynthia_pots_stats);
+
+STATIC mp_obj_t tulip_cynthia_pots_config(size_t n_args, const mp_obj_t *args) {
+    float db_still = mp_obj_get_float(args[0]);
+    float db_move = mp_obj_get_float(args[1]);
+    int mux_us = mp_obj_get_int(args[2]);
+    int adc_us = mp_obj_get_int(args[3]);
+    int single = mp_obj_get_int(args[4]);
+    int paused = mp_obj_get_int(args[5]);
+    cynthia_pots_set_config(db_still, db_move, mux_us, adc_us, single, paused);
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_pots_config_obj, 6, 6, tulip_cynthia_pots_config);
+
+STATIC mp_obj_t tulip_cynthia_pots_reset_travel(void) {
+    cynthia_pots_reset_travel();
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_reset_travel_obj, tulip_cynthia_pots_reset_travel);
 
 // The captured audio as 16-bit signed little-endian mono, ready to hand
 // straight to amy.load_sample_bytes.
@@ -2229,6 +2371,13 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_deinit), MP_ROM_PTR(&tulip_cynthia_pots_deinit_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_ready), MP_ROM_PTR(&tulip_cynthia_pots_ready_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_sweep), MP_ROM_PTR(&tulip_cynthia_pots_sweep_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_start), MP_ROM_PTR(&tulip_cynthia_pots_start_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_stop), MP_ROM_PTR(&tulip_cynthia_pots_stop_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_poll), MP_ROM_PTR(&tulip_cynthia_pots_poll_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_pot_info), MP_ROM_PTR(&tulip_cynthia_pots_pot_info_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_stats), MP_ROM_PTR(&tulip_cynthia_pots_stats_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_config), MP_ROM_PTR(&tulip_cynthia_pots_config_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_reset_travel), MP_ROM_PTR(&tulip_cynthia_pots_reset_travel_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_record), MP_ROM_PTR(&tulip_cynthia_mic_record_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_bytes), MP_ROM_PTR(&tulip_cynthia_mic_bytes_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_info), MP_ROM_PTR(&tulip_cynthia_mic_info_obj) },

@@ -140,18 +140,21 @@ def pots_report():
         period = (drv.effective_period_ms() if hasattr(drv, "effective_period_ms")
                   else drv.scan_period())
         mode = drv.sweep_mode() if hasattr(drv, "sweep_mode") else "?"
+        mode_lbl = ("C Core0" if mode == "c-bg" else
+                    ("C" if mode == "c" else ("Python" if mode == "python" else str(mode))))
         print("scan: %.2f ms measured, period %s, bus %s%s"
               % (drv.sweep_ms(),
                  "stopped" if period is None else "%d ms" % period,
-                 "C" if mode == "c" else ("Python" if mode == "python" else mode),
-                 " (auto 2x)" if getattr(drv, "auto_pace", lambda: False)() else ""))
+                 mode_lbl,
+                 "" if mode == "c-bg" else
+                 (" (auto 2x)" if getattr(drv, "auto_pace", lambda: False)() else "")))
         if hasattr(drv, "sweep_breakdown"):
             r, u, l = drv.sweep_breakdown()
             print("      bus %.2f ms + maths %.2f ms + leds %.2f ms" % (r, u, l))
         if hasattr(drv, "travel_report"):
             for line in drv.travel_report():
                 print("      " + line)
-        if hasattr(drv, "hot_pots"):
+        if mode != "c-bg" and hasattr(drv, "hot_pots"):
             hot = drv.hot_pots()
             print("      hot: %s" % (", ".join("P%02d" % (i + 1) for i in hot)
                                      if hot else "none (idle sweep)"))

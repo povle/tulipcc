@@ -52,32 +52,23 @@ import time
 
 NUM_POTS = 16
 
-# Each wiper covers 340 deg electrically (datasheet: 340 deg 1-phase,
-# 360 deg 2-phase). The two wipers are offset 180 deg.
-WIPER_RANGE_DEG = 340.0
-# Raw-counts threshold for deadzone detection (wiper near the ADC rails).
-#
-# A wiper is non-linear at the ends of its 340-degree track, so the outer ~10%
-# of its span is not trustworthy as an angle source. 60 counts (6%) was too
-# tight: a wiper reading 961 is 62 counts from the rail — inside its own
-# non-linear region — yet counted as "good", so when its partner was railed the
-# code trusted the bad one and produced a stable-but-wrong angle.
+# Measured across mid-track pots on the CYNTHIA panel: mean |raw0 - raw1| =
+# 548.2 counts -> 336.0 deg electrical span (RMS wiper agreement 0.66 deg vs
+# 2.29 deg at the nominal 340 deg). The two wipers are offset 180 deg.
+WIPER_RANGE_DEG = 336.0
+# Raw-counts threshold for rail deadzone (outer ~33 deg of each wiper's track).
 DEADZONE_RAW = 100
+# Partner deadzone sits at raw 475..548 (~156..180 deg); +-75 counts (~25 deg)
+# margin gives [400..623]. Whenever one wiper is inside this band, its partner
+# is in its open-circuit deadzone (railed OR floating mid-range, e.g. P06/P09).
+CENTER_LO = 400
+CENTER_HI = 623
 
-# How closely the two wiper estimates must agree to be averaged.
-AVG_DEG = 10.0
+# How closely the two wiper estimates must agree to be distance-blended.
+AVG_DEG = 12.0
 
-# Disagreement that can only mean the two channels are reading DIFFERENT
-# SENSORS (a mis-paired address, or crosstalk). Mechanical play and wiper
-# tolerance are a few degrees, and a wiper compressed near the end of its travel
-# reads plausibly-but-wrongly by tens of degrees, so the bar has to sit well
-# above those and well below the 140-175 deg a genuinely different sensor
-# shows. This replaced PAIR_TOL_DEG (20 deg) as the rejection test, because a
-# 20 deg bar rejected every sample across the arc where one wiper is compressed
-# - that was the dead 162..174: both wipers "alive", one of them wrong, and the
-# wrong one vetoing the right one.
-MISPAIR_DEG = 100.0
-
+# Disagreement threshold for fallback pair check outside center zones.
+MISPAIR_DEG = 45.0
 
 def _wiper_dist(raw):
     """Distance from a wiper's own end of travel, in counts (0..511).
@@ -271,8 +262,8 @@ LED_TIMING = (300, 900, 600, 600)
 # did not, because there the real movement swamps it. Measured: 2 deg gave 58%
 # emitted-per-travel on a slow turn against 93% on a fast one. 4 deg is above
 # the noise and still half the lag of the still bar.
-DELTA_DEADBAND_DEG = 5.0
-DELTA_DEADBAND_MOVING_DEG = 4.0
+DELTA_DEADBAND_DEG = 3.0
+DELTA_DEADBAND_MOVING_DEG = 2.0
 MOVING_HOLD_SCANS = 4
 
 # Rotation per scan that no hand can produce: 90 deg in a 20ms scan is 12.5
@@ -484,7 +475,12 @@ class Driver:
         # "white" (level -> brightness of white, the default), "hue" (the old
         # position-colour map) or "manual" (explicit set_leds).
         self._led_mode = str(cfg_entry.get("led_mode", "white"))
-
+        # Core-0 C background scanner state (see _start_c_sweep / poll).
+        self._c_bg = False
+        self._c_tulip = None
+        self._c_deltas = [0.0] * NUM_POTS
+        self._c_angles = [0.0] * NUM_POTS
+        self._c_sweep = None
     # --- lifecycle ---
 
     def start(self):
@@ -588,6 +584,15 @@ class Driver:
                 self._anim_next = time.ticks_ms()
 
     def stop(self):
+        # Stop the Core-0 C background scanner and release its SPI host first.
+        if self._c_bg and self._c_tulip is not None:
+            try:
+                self._c_tulip.cynthia_pots_deinit()
+            except Exception:
+                pass
+            self._c_bg = False
+            self._c_sweep = None
+            self._c_tulip = None
         # Release the SPI host too: machine.SPI(id) cannot be created twice, so
         # a stop()/start() pair (instrument switch, driver reload) would fail
         # with "SPI host already in use" if the peripheral stayed claimed.
@@ -602,7 +607,6 @@ class Driver:
             self._delta[i] = 0.0
         self._has_delta = False
         self.slot.release()
-
     # --- MCP3002 ---
 
     def _read_adc(self, channel):
@@ -662,57 +666,72 @@ class Driver:
 
     def _compute_angle(self, raw0, raw1):
         """Angle only; see _compute_angle_ex. Kept pure for the scope/self-test
-        callers, which must not disturb the driver's source hysteresis."""
+        callers, which must not disturb the driver's continuity state."""
         return self._compute_angle_ex(raw0, raw1)[0]
 
-    def _compute_angle_ex(self, raw0, raw1, prefer=None):
-        """Angle, and WHICH wiper produced it (None when they were averaged).
+    def _compute_angle_ex(self, raw0, raw1, prefer=None, prev_ang=None):
+        """Smooth, deadzone-immune angle reconstruction matching cynthia_pots.c.
 
-        `prefer` is the wiper used last scan. While it is still alive and the
-        two disagree, keep using it: the disagreement means one wiper is
-        compressed near its own end, and which one looks "safer" flips between
-        scans as the knob moves - each flip steps the angle by tens of degrees.
-        `_update_pot` turns such a step into a resync instead of a delta, but
-        not flipping at all is better.
+        Returns (angle_deg, src) where src is None when blended, 0 for wiper 0,
+        1 for wiper 1. Weights taper smoothly to 0 at DEADZONE_RAW and at the
+        partner's center zone [CENTER_LO..CENTER_HI], eliminating handoff steps
+        and handling open-circuit floating wipers (e.g. P06/P09) cleanly.
         """
-        ang0 = (raw0 / 1023.0) * WIPER_RANGE_DEG           # 0..340
-        ang1 = (raw1 / 1023.0) * WIPER_RANGE_DEG + 180.0   # 180..520
+        ang0 = (raw0 / 1023.0) * WIPER_RANGE_DEG
+        ang1 = (raw1 / 1023.0) * WIPER_RANGE_DEG + 180.0
         if ang1 >= 360.0:
             ang1 -= 360.0
         d0 = _wiper_dist(raw0)
         d1 = _wiper_dist(raw1)
-        # A wiper at either end of its own track is unusable: it reads the rail
-        # or, worse, reads plausibly while being wrong.
-        alive0 = d0 > DEADZONE_RAW
-        alive1 = d1 > DEADZONE_RAW
+        in_c0 = (CENTER_LO <= raw0 <= CENTER_HI)
+        in_c1 = (CENTER_LO <= raw1 <= CENTER_HI)
         diff = ang1 - ang0
         if diff > 180.0:
             diff -= 360.0
         elif diff < -180.0:
             diff += 360.0
 
+        if d0 > DEADZONE_RAW and d1 > DEADZONE_RAW and -AVG_DEG <= diff <= AVG_DEG:
+            span = float(CENTER_LO - DEADZONE_RAW)
+            w0 = 0.0 if in_c1 else min(1.0, (d0 - DEADZONE_RAW) / span)
+            w1 = 0.0 if in_c0 else min(1.0, (d1 - DEADZONE_RAW) / span)
+            wsum = w0 + w1
+            if wsum > 0.0:
+                return (ang0 + diff * (w1 / wsum)) % 360.0, None
+
+        alive0 = d0 > DEADZONE_RAW
+        alive1 = d1 > DEADZONE_RAW
+        if prev_ang is not None and alive0 and alive1:
+            e0 = _circ_diff(ang0, prev_ang)
+            e1 = _circ_diff(ang1, prev_ang)
+            if e0 < 25.0 and e1 > 35.0:
+                return ang0, 0
+            if e1 < 25.0 and e0 > 35.0:
+                return ang1, 1
+
+        if in_c1 and not in_c0:
+            return ang1, 1
+        if in_c0 and not in_c1:
+            return ang0, 0
+        if in_c0 and in_c1:
+            if prev_ang is not None:
+                if _circ_diff(ang0, prev_ang) <= _circ_diff(ang1, prev_ang):
+                    return ang0, 0
+                return ang1, 1
+            return (ang0, 0) if d0 >= d1 else (ang1, 1)
+
+        if alive0 and not alive1:
+            return ang0, 0
+        if alive1 and not alive0:
+            return ang1, 1
         if alive0 and alive1:
-            if diff > MISPAIR_DEG or diff < -MISPAIR_DEG:
-                return None, None               # different sensors: reject
-            if diff < AVG_DEG and diff > -AVG_DEG:
-                return ang0 + diff * 0.5, None  # both good: average halves noise
-            # Loose agreement: one wiper is compressed near ITS end of travel
-            # and its estimate is the wrong one. Prefer the wiper we were
-            # already using; otherwise take the one further from its own end -
-            # never the other way round, because letting the compressed wiper
-            # veto its partner is what killed an arc of the turn.
             if prefer == 0:
                 return ang0, 0
             if prefer == 1:
                 return ang1, 1
-            return (ang0, 0) if d0 > d1 else (ang1, 1)
-
-        if alive0:
-            return ang0, 0
-        if alive1:
-            return ang1, 1
+            if -MISPAIR_DEG <= diff <= MISPAIR_DEG:
+                return (ang0, 0) if d0 >= d1 else (ang1, 1)
         return None, None
-
     # --- scan ---
 
     def scan(self):
@@ -743,11 +762,28 @@ class Driver:
             self._update_leds()
         self._leds_ms = time.ticks_diff(time.ticks_us(), t_led) / 1000.0
 
-    def _start_c_sweep(self):
-        """Claim the SPI host for the C sweep, and prove it works first.
+    def _push_c_config(self):
+        """Mirror current runtime-tunable settings into the Core-0 C task."""
+        if not self._c_bg or self._c_tulip is None:
+            return
+        try:
+            self._c_tulip.cynthia_pots_config(
+                self._deadband,
+                self._deadband_moving,
+                self._mux_settle_us,
+                ADC_SETTLE_US,
+                -1 if self._single_pot is None else int(self._single_pot),
+                1 if self._scan_period_ms is None else 0,
+            )
+        except Exception:
+            pass
 
-        Leaves self._c_sweep as a callable on success; leaves it None and
-        releases the bus on failure so the caller falls back to Python.
+    def _start_c_sweep(self):
+        """Claim the SPI host for the C sweep, prove it works, and launch the
+        Core-0 FreeRTOS background scanner task.
+
+        Leaves self._c_bg=True on success; releases the bus and falls back to
+        Python if hardware init or validation fails.
         """
         try:
             import tulip
@@ -759,10 +795,6 @@ class Driver:
             print("cynthia: firmware has no C pot sweep, using Python")
             return
         g = _pins.SLOT_GPIOS[self.slot.id]
-        # slot 0 -> machine.SPI(0) = SPI2, slot 1 -> SPI3, matching Slot.spi.
-        # If that host is already claimed (a previous start() left a machine.SPI
-        # allocated, or something else grabbed it), try the other one before
-        # giving up - the GPIO matrix lets these pins reach either.
         rc = None
         for host in (self.slot.id + 2, 5 - self.slot.id):
             try:
@@ -795,9 +827,15 @@ class Driver:
         except Exception:
             ok = 0
         if ok >= C_SWEEP_MIN_VALID:
-            # verify_sweep re-reads through the Python bus, which the C now
-            # owns; the pair check in _scan_all still runs on every scan.
             self._verify = False
+            if hasattr(tulip, "cynthia_pots_start") and self.cfg.get("c_bg_task", True):
+                if tulip.cynthia_pots_start():
+                    self._c_bg = True
+                    self._c_tulip = tulip
+                    self._push_c_config()
+                    print("cynthia: pot scanner running in C on Core 0 (%d/%d sensors sane)"
+                          % (ok, NUM_POTS))
+                    return
             print("cynthia: pot sweep in C (%d/%d sensors sane)" % (ok, NUM_POTS))
             return
         print("cynthia: C pot sweep failed validation (%d/%d), using Python"
@@ -807,7 +845,6 @@ class Driver:
             tulip.cynthia_pots_deinit()
         except Exception:
             pass
-
     def _read_all_raw(self, reset=True):
         """One sweep of every address, into _phase0/_phase1. No derived state.
 
@@ -838,22 +875,8 @@ class Driver:
                 self._pulse_counter()
 
     def _pair_ok(self, raw0, raw1):
-        """Side-effect-free twin of _compute_angle's validity rule, used by the
-        sweep gate. Must stay in step with it or the two disagree about what a
-        valid sample is."""
-        t0 = _wiper_dist(raw0) > DEADZONE_RAW
-        t1 = _wiper_dist(raw1) > DEADZONE_RAW
-        if t0 and t1:
-            a0 = (raw0 / 1023.0) * WIPER_RANGE_DEG
-            a1 = ((raw1 / 1023.0) * WIPER_RANGE_DEG + 180.0) % 360.0
-            d = a1 - a0
-            if d > 180.0:
-                d -= 360.0
-            elif d < -180.0:
-                d += 360.0
-            return -MISPAIR_DEG <= d <= MISPAIR_DEG
-        return t0 or t1
-
+        """Side-effect-free twin of _compute_angle's validity rule."""
+        return self._compute_angle_ex(raw0, raw1)[0] is not None
     def _bad_pair_count(self):
         """How many sensors' two wipers disagree (the slip/crosstalk gate).
 
@@ -983,7 +1006,8 @@ class Driver:
                 self._last_dir[i] = 0
             return
 
-        ang, src = self._compute_angle_ex(m0, m1, self._src[i])
+        prev_ang = (self.values[i] * 360.0) if self._anchor[i] is not None else None
+        ang, src = self._compute_angle_ex(m0, m1, self._src[i], prev_ang)
         resync = False
         if ang is not None:
             prev_src = self._src[i]
@@ -1125,12 +1149,32 @@ class Driver:
             now_ms = time.ticks_ms()
         if self._anim_phase:
             self._boot_tick(now_ms)
+        if self._c_bg and self._c_tulip is not None:
+            # Core-0 C task scans all 16 pots continuously at ~200-250 Hz,
+            # completely decoupled from Core-1 OLED I2C flushes and Python VM
+            # overhead. Here we just drain its pre-accumulated turns (~25 us).
+            mask = self._c_tulip.cynthia_pots_poll(self._c_angles, self._c_deltas)
+            rev = self._reverse_parity
+            for i in range(NUM_POTS):
+                self.values[i] = self._c_angles[i]
+            if mask:
+                for i in range(NUM_POTS):
+                    if mask & (1 << i):
+                        turns = self._c_deltas[i]
+                        if rev is not None and (i & 1) == rev:
+                            turns = -turns
+                        self._delta[i] += turns
+                        self._has_delta = True
+            t_led = time.ticks_us()
+            if self._leds and self._led_mode != "manual":
+                self._update_leds()
+            self._leds_ms = time.ticks_diff(time.ticks_us(), t_led) / 1000.0
+            return
         period = self._scan_period_ms
         if period is None:
             return
         if self._auto_pace:
             period = self.effective_period_ms()
-
         # Any hot pot? Then the budget goes to it and the full sweep drops to
         # the idle cadence (it is only there to notice the NEXT pot moving).
         hot = None
@@ -1202,6 +1246,8 @@ class Driver:
 
     def scan_retries(self):
         """Sweeps discarded because too many pairs disagreed (address slip)."""
+        if self._c_bg and self._c_tulip is not None:
+            return self._c_tulip.cynthia_pots_stats()[4]
         return self._scan_retries
 
     # --- on-device self-test -------------------------------------------------
@@ -1574,6 +1620,9 @@ class Driver:
 
     def settle_delta(self, pot):
         """(d0, d1) = |real - dummy| of the last conversion of each wiper."""
+        if self._c_bg and self._c_tulip is not None:
+            info = self._c_tulip.cynthia_pots_pot_info(pot)
+            return (info[4], info[5])
         return (self._sd0[pot], self._sd1[pot])
 
     def set_mux_settle(self, us):
@@ -1582,8 +1631,8 @@ class Driver:
         if us < 0:
             us = 0
         self._mux_settle_us = us
+        self._push_c_config()
         return us
-
     def mux_settle(self):
         return self._mux_settle_us
 
@@ -1600,8 +1649,8 @@ class Driver:
             if pot < 0 or pot >= NUM_POTS:
                 pot = 0
             self._single_pot = pot
+        self._push_c_config()
         return self._single_pot
-
     def single_pot(self):
         return self._single_pot
 
@@ -1622,14 +1671,19 @@ class Driver:
             self._scan_period_ms = ms
             self._scan_saved_ms = ms
             self._auto_pace = False
+        self._push_c_config()
         return self._scan_period_ms
-
     def scan_period(self):
         """Configured period, or None when stopped (see set_scan_period)."""
         return self._scan_period_ms
 
     def effective_period_ms(self):
         """The period poll() actually uses right now (auto-pacing applied)."""
+        if self._c_bg and self._c_tulip is not None:
+            st = self._c_tulip.cynthia_pots_stats()
+            if st[6]:
+                return None
+            return max(1, int((st[1] + 500) // 1000))
         period = self._scan_period_ms
         if period is None or not self._auto_pace:
             return period
@@ -1641,9 +1695,11 @@ class Driver:
         return period
 
     def sweep_mode(self):
-        """'c', 'python' or None (stopped) - which bus path is in use."""
+        """'c-bg', 'c', 'python' or None (stopped) - which bus path is in use."""
         if self._scan_period_ms is None:
             return None
+        if self._c_bg:
+            return "c-bg"
         return "c" if self._c_sweep is not None else "python"
 
     def reset_travel(self):
@@ -1653,6 +1709,8 @@ class Driver:
         way to compare a slow turn against a fast one, because the counters
         otherwise accumulate across both.
         """
+        if self._c_bg and self._c_tulip is not None:
+            self._c_tulip.cynthia_pots_reset_travel()
         for i in range(NUM_POTS):
             self._travel_deg[i] = 0.0
             self._emit_deg[i] = 0.0
@@ -1670,6 +1728,19 @@ class Driver:
         slow turn look like it lost half its movement.
         """
         out = []
+        if self._c_bg and self._c_tulip is not None:
+            for i in range(NUM_POTS):
+                info = self._c_tulip.cynthia_pots_pot_info(i)
+                t = info[10]
+                if (t if t >= 0.0 else -t) < min_deg:
+                    continue
+                e = info[11]
+                resyncs = info[9]
+                out.append("P%02d travel %+.0f deg, emitted %.0f (%.0f%%), resyncs %d"
+                           % (i + 1, t, e,
+                              100.0 * e / (t if t > 0.0 else -t) if t else 0.0,
+                              resyncs))
+            return out
         for i in range(NUM_POTS):
             t = self._travel_deg[i]
             if (t if t >= 0.0 else -t) < min_deg:
@@ -1682,6 +1753,8 @@ class Driver:
 
     def hot_pots(self):
         """Pot indices currently being polled at the fast cadence."""
+        if self._c_bg:
+            return []
         now = time.ticks_ms()
         out = []
         for i in range(NUM_POTS):
@@ -1691,10 +1764,14 @@ class Driver:
 
     def sweep_ms(self):
         """Measured cost of the last scan, ms. Auto-pacing is 2x this."""
+        if self._c_bg and self._c_tulip is not None:
+            return self._c_tulip.cynthia_pots_stats()[0] / 1000.0
         return self._sweep_ms
 
     def sweep_breakdown(self):
         """(raw bus, per-pot maths, LED write) ms for the last scan."""
+        if self._c_bg and self._c_tulip is not None:
+            return (self._c_tulip.cynthia_pots_stats()[0] / 1000.0, 0.0, self._leds_ms)
         return (self._raw_ms, self._update_ms, self._leds_ms)
 
     def auto_pace(self, on=None):
@@ -1708,18 +1785,23 @@ class Driver:
 
     def scan_once(self):
         """Force one scan regardless of the pacing/stop state."""
+        if self._c_bg and self._c_tulip is not None:
+            self._c_tulip.cynthia_pots_poll(self._c_angles, self._c_deltas)
+            for i in range(NUM_POTS):
+                self.values[i] = self._c_angles[i]
+            return self.values
         self.scan()
         return self.values
 
     def debug(self):
-        """Per-pot (index, raw0, raw1, angle_deg) for diagnosing a bad board.
-
-        raw0/raw1 are the two wiper ADC counts (0..1023) and angle_deg is the
-        reconciled 0..360 position. If the raws are stable but the angle jumps,
-        the reconciler is at fault (software); if the raws themselves jump, it is
-        the sensing (hardware/noise/mux).
-        """
+        """Per-pot (index, raw0, raw1, used0, used1, angle_deg, pair_err)."""
         out = []
+        if self._c_bg and self._c_tulip is not None:
+            for i in range(NUM_POTS):
+                info = self._c_tulip.cynthia_pots_pot_info(i)
+                out.append((i, info[0], info[1], info[2], info[3],
+                            round(info[6], 1), info[8]))
+            return out
         for i in range(NUM_POTS):
             out.append((i, self._phase0[i], self._phase1[i],
                         self._used0[i], self._used1[i],
@@ -1727,9 +1809,10 @@ class Driver:
         return out
 
     def pair_errors(self, pot):
-        """Pairs rejected for `pot` (see PAIR_OFFSET_RAW)."""
+        """Pairs rejected for `pot`."""
+        if self._c_bg and self._c_tulip is not None:
+            return self._c_tulip.cynthia_pots_pot_info(pot)[8]
         return self._pair_err[pot]
-
     def timing(self):
         """(spi_baudrate, mux_settle_us) currently in use."""
         return (self._spi_baud, self._mux_settle_us)
@@ -1769,6 +1852,7 @@ class Driver:
     def set_delta_deadband(self, deg):
         """Change the rotation hysteresis at runtime (diagnostic aid)."""
         self._deadband = float(deg)
+        self._push_c_config()
         return self._deadband
 
     def delta_deadband(self):
@@ -1781,6 +1865,7 @@ class Driver:
         the still bar only guards against noise. 1-2 deg is the useful range.
         """
         self._deadband_moving = float(deg)
+        self._push_c_config()
         return self._deadband_moving
 
     def deadband_moving(self):
@@ -1788,8 +1873,9 @@ class Driver:
 
     def glitch_count(self):
         """Samples rejected as impossible movement (see GLITCH_DEG)."""
+        if self._c_bg and self._c_tulip is not None:
+            return self._c_tulip.cynthia_pots_stats()[3]
         return self._glitches
-
     def knob_deltas(self):
         """Rotation since the last call: [(pot_index, turns)]. Deltas are
         consumed. Returns () (no allocation) when nothing turned."""
@@ -1928,6 +2014,8 @@ class Driver:
 
     def led_residual(self, i):
         """Rotation sitting inside the deadband for pot `i`, in turns (0..1)."""
+        if self._c_bg and self._c_tulip is not None:
+            return self._c_tulip.cynthia_pots_pot_info(i)[7] / 360.0
         return self._resid[i]
 
     def set_led_max(self, v):
