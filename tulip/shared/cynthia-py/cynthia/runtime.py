@@ -1568,13 +1568,10 @@ def _handle_joystick_patch_list(jx, jy):
 
 
 def _octave_feedback(before, after):
-    """Show the new octave, and say so when it is already at the limit."""
-    if after == before and abs(after) >= 4:
-        toast(t("oct_limit"), 900)
-    else:
-        toast("%s %+d" % (t("oct"), after), 700)
+    """Repaint header for the new octave (no center toast popup)."""
+    if after != before:
+        mark_dirty()
     print("cynthia: octave", after)
-
 
 def _handle_event(ev):
     global _menu_active, _menu_row, _menu_col, _menu_insts, _menu_last_sel

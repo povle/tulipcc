@@ -174,10 +174,11 @@ class Driver:
             pressed = 0 if (bits[addr] >> pin) & 1 else 1
             if self._key_state.get(note, 0) != pressed:
                 self._key_state[note] = pressed
+                key_idx = note - _BASE_NOTE
                 if pressed:
-                    midi.note_on(note)
+                    midi.note_on(key_idx)
                 else:
-                    midi.note_off(note)
+                    midi.note_off(key_idx)
         # Buttons (all on 0x20).
         b0 = bits[MCP_ADDR_1]
         for (addr, pin), idx in _PIN_TO_BTN.items():

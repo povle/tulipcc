@@ -124,6 +124,10 @@ static volatile uint32_t s_task_loop_count = 0;
 static volatile uint32_t s_ads_read_count = 0;
 
 static bool s_key_state[CYNTHIA_NUM_KEYS] = {false};
+// Latched MIDI note sent on Note-On for each held key (0xFF = not held).
+// Used on Note-Off so octave shifts while a key is held still release the
+// exact note that was triggered instead of stranding it.
+static uint8_t s_key_active_note[CYNTHIA_NUM_KEYS];
 static uint32_t s_key_last_change[CYNTHIA_NUM_KEYS] = {0};
 static bool s_mcp_btn_state[4] = {false};
 static uint32_t s_mcp_btn_debounce[4] = {0};
@@ -262,6 +266,7 @@ static void read_pot_mux(uint8_t pot_idx);
 static void read_joystick_axes(void);
 
 void cynthia_input_init(void) {
+    memset(s_key_active_note, 0xFF, sizeof(s_key_active_note));
     fprintf(stderr, "cynthia_input_init: configuring I2C buses...\n"); fflush(stderr);
 
     // 0a. Configure I2C Master on Bus 0 (pins 17 SDA, 16 SCL)
@@ -404,22 +409,38 @@ static void scan_keys_and_buttons(uint32_t now_ms) {
                 s_key_last_change[i] = now_ms;
                 s_key_state[i] = pressed;
 
-                int note = BASE_NOTE + i + (s_octave_shift * 12);
-                if (note < 0) note = 0;
-                if (note > 127) note = 127;
-
                 uint8_t midi_msg[3];
                 if (pressed) {
+                    int note = BASE_NOTE + i + (s_octave_shift * 12);
+                    if (note < 0) note = 0;
+                    if (note > 127) note = 127;
+                    s_key_active_note[i] = (uint8_t)note;
                     midi_msg[0] = 0x90; // Note On ch 0
                     midi_msg[1] = (uint8_t)note;
                     midi_msg[2] = 100;  // Fixed velocity
-                } else {
-                    midi_msg[0] = 0x80; // Note Off ch 0
-                    midi_msg[1] = (uint8_t)note;
-                    midi_msg[2] = 0;
+                    midi_local(midi_msg, 3);
+                    midi_tap_push(midi_msg, 3);
+                } else if (s_key_active_note[i] <= 127) {
+                    uint8_t note = s_key_active_note[i];
+                    s_key_active_note[i] = 0xFF;
+                    // If another physical key is currently holding the exact same
+                    // MIDI note (possible after an octave switch), defer Note-Off
+                    // until the last key holding that pitch releases.
+                    bool still_held = false;
+                    for (uint8_t k = 0; k < CYNTHIA_NUM_KEYS; k++) {
+                        if (s_key_active_note[k] == note) {
+                            still_held = true;
+                            break;
+                        }
+                    }
+                    if (!still_held) {
+                        midi_msg[0] = 0x80; // Note Off ch 0
+                        midi_msg[1] = note;
+                        midi_msg[2] = 0;
+                        midi_local(midi_msg, 3);
+                        midi_tap_push(midi_msg, 3);
+                    }
                 }
-                midi_local(midi_msg, 3);
-                midi_tap_push(midi_msg, 3);
             }
         }
     }

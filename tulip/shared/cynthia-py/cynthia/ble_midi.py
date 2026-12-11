@@ -72,7 +72,7 @@ _state = {
 }
 
 _need_adv = False
-_ble = None
+_need_all_notes_off = False
 _conn = None
 _handle = None
 _irq_set = False
@@ -121,12 +121,24 @@ def consume_pending():
 
 
 def service():
-    """Housekeeping driven by the UI poll (VM thread): re-advertise, trust."""
-    global _need_adv
+    """Housekeeping driven by the UI poll (VM thread): re-advertise, silence."""
+    global _need_adv, _need_all_notes_off
+    if _need_all_notes_off:
+        _need_all_notes_off = False
+        try:
+            from . import midi as _midi
+            # Send CC123 locally only (not forwarded) so notes held by a
+            # disconnected BLE host never hang forever.
+            _echo_guard[0] = True
+            try:
+                _midi.all_notes_off()
+            finally:
+                _echo_guard[0] = False
+        except Exception:
+            pass
     if _need_adv and _state["enabled"] and not _state["connected"]:
         _need_adv = False
         _advertise()
-
 
 def is_connected():
     """Cheap bool: avoid building a status dict on every UI poll."""
@@ -210,7 +222,7 @@ def _irq(event, data):
     MicroPython task is on core 1, and a panic inside it takes the whole board
     down. Re-advertising is done by the poll (_service()).
     """
-    global _conn, _need_adv
+    global _conn, _need_adv, _need_all_notes_off
     try:
         if event == _IRQ_CENTRAL_CONNECT:
             conn_handle, _addr_type, _addr = data
@@ -222,6 +234,7 @@ def _irq(event, data):
             _conn = None
             _state["connected"] = False
             _need_adv = True
+            _need_all_notes_off = True
         elif event == _IRQ_GATTS_WRITE:
             conn_handle, attr_handle = data
             if attr_handle != _handle:

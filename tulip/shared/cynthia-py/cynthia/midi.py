@@ -38,6 +38,10 @@ _channel = 0        # MIDI channel index (0 = ch 1)
 _velocity = 100     # fixed note-on velocity (no velocity sensing)
 _base_note = 48     # C3; 28 keys -> notes 48..75
 _octave_shift = 0   # firmware note offset, clamped (-4..+4 octaves)
+# Map physical key -> (channel, midi_note) latched at note_on so note_off
+# always releases the exact (channel, note) that was started even if
+# octave_shift, base_note, or channel changed while the key was held.
+_active_notes = {}
 
 
 def channel(ch=None):
@@ -89,25 +93,24 @@ def remove_forwarder(fn):
         pass
 
 
-def inject(data=None, n=None):
+def inject(data=None, n=None, dedupe=False):
     """Inject the message in _buf (when data is None) or `data`.
 
-    tulip.midi_local() accepts only `bytes` (upstream API), so _buf is
-    snapshotted to bytes lazily. The snapshot is cached on the message
-    value: repeated identical sends — the joystick path calls this at
-    ~96Hz for pitch bend and mod wheel — allocate nothing at all.
+    `dedupe=True` skips sending when the message is identical to the previous
+    sent message (continuous controllers). Note/panic messages pass
+    `dedupe=False` so repeated note-ons, note-offs, or all-notes-off are never
+    silently dropped.
     """
     global _last_msg, _last_bytes
     if data is None:
         msg = (_buf[0], _buf[1], _buf[2]) if n is None else tuple(_buf[:n])
-        if msg == _last_msg:
+        if dedupe and msg == _last_msg:
             return
         _last_msg = msg
         _last_bytes = bytes(msg)
         tulip.midi_local(_last_bytes)
         # Forward AFTER local send so a slow/absent BLE link cannot delay the
-        # synth, and only for messages that actually changed (the dedupe above
-        # already filtered repeats). Zero cost when nobody registered.
+        # synth, and only for messages that actually changed (when deduped).
         if _forwarders:
             for _fn in _forwarders:
                 try:
@@ -124,43 +127,68 @@ def inject(data=None, n=None):
                 except Exception:
                     pass
 
-
 def note_on(key, vel=None, ch=None):
     """Key index (0-based from the keyboard's lowest key) -> MIDI note-on."""
     if vel is None:
         vel = _velocity
     if ch is None:
         ch = _channel
+    ch = ch & 0x0F
+    # If this key was somehow already active (e.g. missed note_off), release
+    # its previous latched note first so no voice gets stranded.
+    prev = _active_notes.pop(key, None)
+    if prev is not None:
+        _buf[0] = 0x80 | prev[0]
+        _buf[1] = prev[1]
+        _buf[2] = 0
+        inject()
     note = _base_note + key + 12 * _octave_shift
     if note < 0:
         note = 0
     elif note > 127:
         note = 127
-    _buf[0] = 0x90 | (ch & 0x0F)
+    _active_notes[key] = (ch, note)
+    _buf[0] = 0x90 | ch
     _buf[1] = note
     _buf[2] = vel & 0x7F
     inject()
 
 
 def note_off(key, ch=None):
-    if ch is None:
-        ch = _channel
-    note = _base_note + key + 12 * _octave_shift
-    if note < 0:
-        note = 0
-    elif note > 127:
-        note = 127
-    _buf[0] = 0x80 | (ch & 0x0F)
+    """Release the exact (channel, note) latched when `key` was pressed."""
+    latched = _active_notes.pop(key, None)
+    if latched is not None:
+        ch, note = latched
+        # If another held key is sounding the same (ch, note) (e.g. after an
+        # octave switch), wait for the last key holding it to release.
+        for other in _active_notes.values():
+            if other == latched:
+                return
+    else:
+        if ch is None:
+            ch = _channel
+        ch = ch & 0x0F
+        note = _base_note + key + 12 * _octave_shift
+        if note < 0:
+            note = 0
+        elif note > 127:
+            note = 127
+    _buf[0] = 0x80 | ch
     _buf[1] = note
     _buf[2] = 0
     inject()
 
 
 def all_notes_off(ch=None):
-    """Panic: CC123 all-notes-off on the keyboard channel."""
+    """Panic: release any latched keys and send CC123 all-notes-off."""
     if ch is None:
         ch = _channel
-    _buf[0] = 0xB0 | (ch & 0x0F)
+    ch = ch & 0x0F
+    if _active_notes:
+        for k in list(_active_notes.keys()):
+            if _active_notes[k][0] == ch:
+                _active_notes.pop(k, None)
+    _buf[0] = 0xB0 | ch
     _buf[1] = 123
     _buf[2] = 0
     inject()
