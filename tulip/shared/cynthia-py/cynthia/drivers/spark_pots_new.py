@@ -418,8 +418,9 @@ class Driver:
         # angle means nothing - the same trap as the header readout). The
         # runtime pushes these with set_led_levels().
         self._led_level = [0.0] * NUM_POTS
-        # Per-LED red end-stop glow expiry (ticks_ms) when rotated past 0% / 100%.
+        # Per-LED end-stop glow expiry (ticks_ms) and side (+1 = >100% red, -1 = <0% blue).
         self._led_limit_until = [0] * NUM_POTS
+        self._led_limit_dir = [0] * NUM_POTS
         # Rotation not yet turned into a delta (inside the deadband), in turns.
         self._resid = [0.0] * NUM_POTS
         # Deadband state: narrow bar while a turn is under way, wide bar once
@@ -1964,10 +1965,11 @@ class Driver:
             return
         self._anim_phase = 0
 
-    def flash_led_limit(self, pot, ms=220):
-        """Glow pot `pot`'s LED red for `ms` ms (rotated past 0% or 100%)."""
+    def flash_led_limit(self, pot, high=True, ms=220):
+        """Glow pot `pot`'s LED red (high=True, >100%) or blue (high=False, <0%)."""
         if 0 <= pot < NUM_POTS:
             self._led_limit_until[pot] = time.ticks_add(time.ticks_ms(), int(ms))
+            self._led_limit_dir[pot] = 1 if high else -1
             if self._led_mode != "manual":
                 self._update_leds()
 
@@ -1981,16 +1983,20 @@ class Driver:
         changed = False
         max_l = self._led_max
         for i in range(len(self._leds)):
-            # End-stop feedback: glow red while the user pushes past 0% or 100%.
+            # End-stop feedback: red when pushed past 100%, blue when pushed below 0%.
             lim_until = self._led_limit_until[i] if i < NUM_POTS else 0
             if lim_until and _ticks_diff(lim_until, now) > 0:
-                r = int(max_l * 255.0 + 0.5)
-                if r < 16:
-                    r = 16
-                key = -1 - r
+                c = int(max_l * 255.0 + 0.5)
+                if c < 16:
+                    c = 16
+                is_high = self._led_limit_dir[i] >= 0
+                key = (-1 - c) if is_high else (-1000 - c)
                 if i < NUM_POTS and self._led_byte[i] == key:
                     continue
-                rgb = (r, 0, 0, 0) if self._led_bpp >= 4 else (r, 0, 0)
+                if is_high:
+                    rgb = (c, 0, 0, 0) if self._led_bpp >= 4 else (c, 0, 0)
+                else:
+                    rgb = (0, 0, c, 0) if self._led_bpp >= 4 else (0, 0, c)
                 self._leds[i] = rgb
                 if i < NUM_POTS:
                     self._led_byte[i] = key
@@ -1998,7 +2004,7 @@ class Driver:
                 continue
             if lim_until:
                 self._led_limit_until[i] = 0
-
+                self._led_limit_dir[i] = 0
             v = self._led_level[i] if i < NUM_POTS else 0.0
             level = v * max_l
             if level < 0.0:

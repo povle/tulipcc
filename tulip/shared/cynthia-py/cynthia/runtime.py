@@ -391,12 +391,10 @@ def _apply_knob_deltas(now):
             if drv is None:
                 drv = _pot_driver()
             if drv is not None and hasattr(drv, "flash_led_limit"):
-                drv.flash_led_limit(ch)
+                drv.flash_led_limit(ch, raw_p > 1.0)
         if p == _pot_pos[ch]:
             # At an end stop: swallow rotation into it, keep the parameter
-            # overlay visible, and glow the pot LED red so the user feels the
-            # end stop on an endless knob.
-            _last_knob_ch = target
+            # overlay visible, and glow the pot LED (red >100%, blue <0%).
             _last_knob_src = ch
             _last_knob_time = now
             mark_dirty()
