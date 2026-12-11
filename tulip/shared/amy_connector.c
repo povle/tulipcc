@@ -247,9 +247,33 @@ void tulip_midi_input_hook(uint8_t * data, uint16_t len, uint8_t is_sysex) {
     }
 }
 
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+static SemaphoreHandle_t s_midi_local_lock = NULL;
+#endif
+
 void midi_local(uint8_t * bytes, uint16_t len) {
 #ifndef AMY_IS_EXTERNAL
+#ifdef ESP_PLATFORM
+    // convert_midi_bytes_to_messages() uses shared static parser state
+    // (current_midi_message, midi_message_slot, sysex_flag). Both Core 0
+    // (cynthia_input_task keys) and Core 1 (Python joystick/BLE MIDI) call
+    // midi_local() concurrently; serialize them to prevent parser corruption
+    // and cross-core races into tulip_midi_input_hook().
+    if (s_midi_local_lock == NULL) {
+        s_midi_local_lock = xSemaphoreCreateMutex();
+    }
+    if (s_midi_local_lock != NULL) {
+        xSemaphoreTake(s_midi_local_lock, portMAX_DELAY);
+    }
+#endif
     convert_midi_bytes_to_messages(bytes, len, 0);
+#ifdef ESP_PLATFORM
+    if (s_midi_local_lock != NULL) {
+        xSemaphoreGive(s_midi_local_lock);
+    }
+#endif
 #endif
 #ifdef __EMSCRIPTEN__
     for(uint16_t i=0;i<len;i++) {

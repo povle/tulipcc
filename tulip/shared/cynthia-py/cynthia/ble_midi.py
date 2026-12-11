@@ -211,36 +211,26 @@ def _irq(event, data):
     down. Re-advertising is done by the poll (_service()).
     """
     global _conn, _need_adv
-    if event == _IRQ_CENTRAL_CONNECT:
-        conn_handle, _addr_type, _addr = data
-        _conn = conn_handle
-        _state["connected"] = True
-        _state["advertising"] = False
-        _state["conn_seq"] += 1
-    elif event == _IRQ_CENTRAL_DISCONNECT:
-        _conn = None
-        _state["connected"] = False
-        # iOS drops the link when it backgrounds the app; ask the poll to
-        # advertise again so re-pairing does not need a reboot.
-        _need_adv = True
-    elif event == _IRQ_GATTS_WRITE:
-        conn_handle, attr_handle = data
-        if attr_handle != _handle:
-            return
-        try:
+    try:
+        if event == _IRQ_CENTRAL_CONNECT:
+            conn_handle, _addr_type, _addr = data
+            _conn = conn_handle
+            _state["connected"] = True
+            _state["advertising"] = False
+            _state["conn_seq"] += 1
+        elif event == _IRQ_CENTRAL_DISCONNECT:
+            _conn = None
+            _state["connected"] = False
+            _need_adv = True
+        elif event == _IRQ_GATTS_WRITE:
+            conn_handle, attr_handle = data
+            if attr_handle != _handle:
+                return
             payload = bytes(_ble.gatts_read(attr_handle))
-        except Exception:
-            return
-        # Hand the bytes to the VM thread; never run AMY code here. The old
-        # fallback called _deliver() inline when the scheduler queue was full,
-        # which meant midi.inject() -> tulip.midi_local() ran on the NimBLE task
-        # concurrently with AMY's own MIDI task on the same core.
-        try:
             micropython.schedule(_deliver, payload)
-        except Exception:
-            _state["rx_dropped"] = _state.get("rx_dropped", 0) + 1
-            _state["error"] = "rx queue full"
-
+    except Exception:
+        _state["rx_dropped"] = _state.get("rx_dropped", 0) + 1
+        _state["error"] = "irq fault"
 
 def _deliver(payload):
     """Parse a BLE-MIDI packet and feed AMY's normal MIDI path."""

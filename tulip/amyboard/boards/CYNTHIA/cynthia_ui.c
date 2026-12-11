@@ -149,11 +149,17 @@ static const uint8_t *font_get_glyph_data(const uint8_t *font, const cynthia_fon
         const uint8_t *table = font + 23 + info->start_pos_unicode;
         p = table;
         uint16_t e;
-        do {
-            p += font_get_word(table, 0);
+        // Walk unicode block table safely: stop on end-of-table sentinel
+        // (offset == 0 or e == 0xFFFF) so a missing codepoint cannot walk
+        // past the end of the font array and trigger a LoadProhibited panic.
+        for (;;) {
+            uint16_t off = font_get_word(table, 0);
             e = font_get_word(table, 2);
+            p += off;
             table += 4;
-        } while (e < encoding);
+            if (e >= encoding || off == 0 || e == 0xFFFF) break;
+        }
+        if (e < encoding) return NULL;
         for (;;) {
             e = u8x8_pgm_read(p) << 8;
             e |= u8x8_pgm_read(p + 1);

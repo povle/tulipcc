@@ -341,21 +341,33 @@ def _push_led_levels():
 def _apply_knob_deltas(now):
     """Relative mode: move each parameter by the rotation just reported."""
     global _last_knob_ch, _last_knob_time, _last_knob_src
+    drv = None
     for ch, d in surface.knob_deltas():
         if ch < 0 or ch >= 16:
             continue
         if _active_pots is not None and ch not in _active_pots:
             continue
         target = _knob_map[ch] if ch < len(_knob_map) else ch
-        p = _pot_pos[ch] + d
+        raw_p = _pot_pos[ch] + d
+        hit_limit = (raw_p < 0.0) or (raw_p > 1.0)
+        p = raw_p
         if p < 0.0:
             p = 0.0
         elif p > 1.0:
             p = 1.0
+        if hit_limit:
+            if drv is None:
+                drv = _pot_driver()
+            if drv is not None and hasattr(drv, "flash_led_limit"):
+                drv.flash_led_limit(ch)
         if p == _pot_pos[ch]:
-            # At an end stop: rotation into it is swallowed, and reversing
-            # responds immediately because the position tracks the end value
-            # rather than the knob's physical angle.
+            # At an end stop: swallow rotation into it, keep the parameter
+            # overlay visible, and glow the pot LED red so the user feels the
+            # end stop on an endless knob.
+            _last_knob_ch = target
+            _last_knob_src = ch
+            _last_knob_time = now
+            mark_dirty()
             continue
         _pot_pos[ch] = p
         _engine.update_pot(target, p)
@@ -363,7 +375,6 @@ def _apply_knob_deltas(now):
         _last_knob_src = ch
         _last_knob_time = now
         mark_dirty()
-
 
 def _arm_pot_pickup():
     """Re-arm pickup: current pot positions become the do-not-touch baseline."""
@@ -1525,9 +1536,9 @@ def _octave_feedback(before, after):
 
 
 def _handle_event(ev):
-    global _menu_active, _menu_row, _menu_col, _menu_insts
-    global _patch_list_active, _patch_list_cursor
-    global _save_menu_active, _save_menu_save_selected
+    global _menu_active, _menu_row, _menu_col, _menu_insts, _menu_last_sel
+    global _patch_list_active, _patch_list_cursor, _patch_list_user
+    global _save_menu_active, _save_menu_save_selected, _pot_dbg_sel
     if not ev:
         return
 
@@ -1538,7 +1549,6 @@ def _handle_event(ev):
             close_pots()
             return
         if _pots_debug:
-            global _pot_dbg_sel
             if kind == "short_press" and idx == 4:
                 drv = _pot_driver()
                 if drv is not None and not drv.scan_enabled():
@@ -1611,7 +1621,6 @@ def _handle_event(ev):
         if _menu_active:
             if kind == "short_press" and idx == 4:
                 # Joystick button short press = select instrument.
-                global _menu_last_sel
                 idx_sel = _menu_selected_index()
                 if idx_sel is None:
                     # Empty grid cell: say so instead of silently doing nothing.
@@ -1657,7 +1666,6 @@ def _handle_event(ev):
                     _save_menu_active = False
                     if new_idx is not None:
                         # C++ switches to the User folder showing the new patch.
-                        global _patch_list_active, _patch_list_user, _patch_list_cursor
                         _patch_list_active = True
                         _patch_list_user = True
                         _rebuild_patch_list()
@@ -1676,17 +1684,17 @@ def _handle_event(ev):
 
         if _settings_active:
             if kind == "short_press" and idx == 4:
-                # Joystick click: activate "Back" (leave), otherwise cycle the
-                # value forward — the same step the joystick's right does, so
-                # the panel button can edit too when the stick is centred.
+                # Joystick click: activate Back / Action / Toggle / Choice so
+                # every row is operable with the click button too.
                 rows = _settings_rows()
                 if 0 <= _settings_row < len(rows):
                     key, skind, _lk = rows[_settings_row]
                     if skind == "back":
                         close_settings()
-                    elif skind == "toggle":
+                    elif skind in ("toggle", "choice", "action"):
                         _settings_step(key, skind, 1)
-                        _draw_ui(force=True)
+                        if _settings_active:
+                            _draw_ui(force=True)
                 return
             if kind == "short_press" and idx == BTN_PATCH_PREV:
                 # Long-press semantics on the hardware buttons are not needed
@@ -1915,10 +1923,14 @@ def _settings_step(key, kind, delta):
         if new:
             _ble.arm_pending()
             if _ble.start(name=_settings.get("ble_name")):
+                global _ble_trust_at
+                _ble_trust_at = time.ticks_add(time.ticks_ms(), 10000)
                 print("cynthia: BLE MIDI enabled")
             else:
+                _ble.clear_pending()
                 print("cynthia: BLE MIDI failed:", _ble.status()["error"])
         else:
+            _ble.clear_pending()
             _ble.stop()
             print("cynthia: BLE MIDI disabled")
     print("cynthia: %s = %s" % (key, new))
@@ -2798,7 +2810,8 @@ def _draw_pots_ui(disp):
         y = 14 + row * 6
         # Name the MAPPED parameter: if pot 3 was reassigned to cutoff, this
         # row must say cutoff, not whatever pot 3 used to do.
-        name = _param_name(_knob_map[i] if i < len(_knob_map) else i)
+        target = _knob_map[i] if i < len(_knob_map) else i
+        name = _param_name(target)
         # In relative mode the bar shows the parameter's virtual position, which
         # is what the knob is actually controlling; the absolute angle would be
         # misleading. "Not captured" only exists in absolute/pickup mode.
@@ -2808,17 +2821,27 @@ def _draw_pots_ui(disp):
         # turning this pot has not changed the sound yet.
         label = disp.fit_text(display.FONT_4X6, name, 34)
         disp.draw_str(display.FONT_4X6, x + 2, y + 5, label, 1)
-        # Bar
+        disc = None
+        if _engine is not None and hasattr(_engine, "pot_display"):
+            try:
+                disc = _engine.pot_display(target, shown)
+            except Exception:
+                disc = None
         bx, bw = x + 38, 24
-        disp.rect(bx, y, bw, 5, 1)
-        w = int((bw - 2) * max(0.0, min(1.0, shown)))
-        if w > 0:
-            disp.fill_rect(bx + 1, y + 1, w, 3, 1)
-        if not armed:
-            # A single diagonal tick in the corner = "not captured yet".
-            disp.pixel(bx + bw - 2, y + 1, 1)
-            disp.pixel(bx + bw - 3, y + 2, 1)
-
+        if disc is not None:
+            d_label, _step_idx, _num_steps = disc
+            d_txt = disp.fit_text(display.FONT_4X6, str(d_label), bw)
+            dw = disp.str_width(display.FONT_4X6, d_txt)
+            disp.draw_str(display.FONT_4X6, bx + max(0, (bw - dw) // 2), y + 5, d_txt, 1)
+        else:
+            disp.rect(bx, y, bw, 5, 1)
+            w = int((bw - 2) * max(0.0, min(1.0, shown)))
+            if w > 0:
+                disp.fill_rect(bx + 1, y + 1, w, 3, 1)
+            if not armed:
+                # A single diagonal tick in the corner = "not captured yet".
+                disp.pixel(bx + bw - 2, y + 1, 1)
+                disp.pixel(bx + bw - 3, y + 2, 1)
 
 # --- Patch save/load UI helpers ---
 
@@ -3086,13 +3109,35 @@ def _draw_ui(force=False):
                 val = None
         if val is None and 0 <= _last_knob_src < len(_pot_pos):
             val = _pot_pos[_last_knob_src]
+        disc = None
+        if _engine is not None and _last_knob_ch >= 0 and hasattr(_engine, "pot_display"):
+            try:
+                disc = _engine.pot_display(_last_knob_ch, val)
+            except Exception:
+                disc = None
         disp.hline(0, 10, display.WIDTH, 1)
-        if val is not None:
+        if disc is not None:
+            # Discrete parameter: show its label right-aligned and segmented
+            # step blocks on the bar instead of a continuous percentage.
+            d_label, step_idx, num_steps = disc
+            d_txt = str(d_label)
+            d_w = disp.str_width(display.FONT_5X7, d_txt)
+            disp.draw_str(display.FONT_5X7, max(96, 126 - d_w), 7, d_txt, 1)
+            if num_steps and num_steps > 0:
+                gap = 2
+                seg_w = max(2, (126 - gap * (num_steps - 1)) // num_steps)
+                for s_i in range(num_steps):
+                    sx = 1 + s_i * (seg_w + gap)
+                    if s_i <= step_idx:
+                        disp.fill_rect(sx, 9, seg_w, 1, 1)
+        elif val is not None:
             if val < 0.0:
                 val = 0.0
             elif val > 1.0:
                 val = 1.0
-            disp.draw_str(display.FONT_5X7, 100, 7, "%d%%" % int(val * 100), 1)
+            v_txt = "%d%%" % int(round(val * 100))
+            v_w = disp.str_width(display.FONT_5X7, v_txt)
+            disp.draw_str(display.FONT_5X7, max(96, 126 - v_w), 7, v_txt, 1)
             bw = int(126 * val)
             if bw > 0:
                 disp.fill_rect(1, 9, bw, 1, 1)
@@ -3100,7 +3145,7 @@ def _draw_ui(force=False):
         text_w = disp.str_width(display.FONT_RESOLEDBOLD, inst_title)
         start_x = max(0, (display.WIDTH - text_w) // 2)
         disp.draw_str(display.FONT_RESOLEDBOLD, start_x, 7, inst_title, 1)
-        # (the one-pixel bar under the row is drawn above, from `val`)
+        # (the one-pixel bar under the row is drawn above, from `disc` or `val`)
     else:
         # Normal header: battery voltage, not joystick
         batt_v = None

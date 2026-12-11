@@ -17,7 +17,7 @@
 
 #define CYNTHIA_INPUT_TASK_PRIORITY   (ESP_TASK_PRIO_MIN + 1)
 #define CYNTHIA_INPUT_TASK_COREID     (0)
-#define CYNTHIA_INPUT_TASK_STACK_SIZE (4 * 1024)
+#define CYNTHIA_INPUT_TASK_STACK_SIZE (8 * 1024)
 #define CYNTHIA_INPUT_TASK_NAME       "cynthia_input_task"
 
 #define MAX_TASKS 17 // includes system tasks

@@ -86,9 +86,15 @@ void cynthia_wdt_feed(void) {
 }
 
 uint32_t cynthia_wdt_since_feed_ms(void) {
-    return now_ms() - s_last_feed_ms;
+    uint32_t last = s_last_feed_ms;
+    uint32_t cur = now_ms();
+    // Cross-core race guard: Core 1 can update s_last_feed_ms between our
+    // read of now_ms() and s_last_feed_ms (or vice versa), making
+    // (cur - last) wrap to ~0xFFFFFFFF and triggering an instant false reboot!
+    // Signed int32_t difference treats a slightly-newer feed as 0 ms elapsed.
+    int32_t diff = (int32_t)(cur - last);
+    return (diff > 0) ? (uint32_t)diff : 0u;
 }
-
 uint32_t cynthia_wdt_feed_count(void) {
     return s_feed_count;
 }
@@ -122,7 +128,8 @@ void cynthia_wdt_check(void) {
     // Feed went stale. Before blaming Python, is audio also dead? If audio is
     // still advancing, this is a genuine Python-side hang (the case the whole
     // mechanism exists for).
-    bool audio_alive = (now_ms() - s_audio_ms) < s_timeout_ms;
+    int32_t audio_diff = (int32_t)(now_ms() - s_audio_ms);
+    bool audio_alive = (audio_diff < (int32_t)s_timeout_ms);
     if (!s_reported) {
         s_reported = true;
         fprintf(stderr,

@@ -118,13 +118,14 @@ static volatile bool s_joy_btn = false;
 static bool s_joy_btn_last = false;
 static uint32_t s_joy_debounce_time = 0;
 static volatile uint8_t s_btn_state = 0; // bitmask; cross-core
-static int8_t s_octave_shift = 0;
-static uint32_t s_task_loop_count = 0;
-static uint32_t s_ads_read_count = 0;
+static volatile int8_t s_octave_shift = 0;
+static volatile uint32_t s_task_loop_count = 0;
+static volatile uint32_t s_ads_read_count = 0;
 
 static bool s_key_state[CYNTHIA_NUM_KEYS] = {false};
 static uint32_t s_key_last_change[CYNTHIA_NUM_KEYS] = {0};
 static bool s_mcp_btn_state[4] = {false};
+static uint32_t s_mcp_btn_debounce[4] = {0};
 static uint32_t s_btn_press_time[5] = {0};
 static bool s_btn_long_fired[5] = {false};
 
@@ -165,26 +166,31 @@ static volatile uint32_t s_midi_tap_dropped = 0;
 
 static void midi_tap_push(const uint8_t *msg, uint8_t len) {
     if (len == 0 || len > 3) return;
-    uint8_t next = (uint8_t)((s_midi_tap_head + 1) % MIDI_TAP_SIZE);
+    uint8_t head = s_midi_tap_head;
+    uint8_t next = (uint8_t)((head + 1) % MIDI_TAP_SIZE);
     if (next == s_midi_tap_tail) {
         s_midi_tap_dropped++;
         return;
     }
-    s_midi_tap[s_midi_tap_head][0] = msg[0];
-    s_midi_tap[s_midi_tap_head][1] = (len > 1) ? msg[1] : 0;
-    s_midi_tap[s_midi_tap_head][2] = (len > 2) ? msg[2] : 0;
-    s_midi_tap_len[s_midi_tap_head] = len;
+    s_midi_tap[head][0] = msg[0];
+    s_midi_tap[head][1] = (len > 1) ? msg[1] : 0;
+    s_midi_tap[head][2] = (len > 2) ? msg[2] : 0;
+    s_midi_tap_len[head] = len;
+    __sync_synchronize();
     s_midi_tap_head = next;
 }
 
 // Pop one tap event into `out`; returns its length or 0 when empty.
 uint8_t cynthia_midi_tap_pop(uint8_t *out) {
-    if (out == 0 || s_midi_tap_tail == s_midi_tap_head) return 0;
-    uint8_t len = s_midi_tap_len[s_midi_tap_tail];
-    out[0] = s_midi_tap[s_midi_tap_tail][0];
-    out[1] = s_midi_tap[s_midi_tap_tail][1];
-    out[2] = s_midi_tap[s_midi_tap_tail][2];
-    s_midi_tap_tail = (uint8_t)((s_midi_tap_tail + 1) % MIDI_TAP_SIZE);
+    uint8_t tail = s_midi_tap_tail;
+    if (out == 0 || tail == s_midi_tap_head) return 0;
+    __sync_synchronize();
+    uint8_t len = s_midi_tap_len[tail];
+    out[0] = s_midi_tap[tail][0];
+    out[1] = s_midi_tap[tail][1];
+    out[2] = s_midi_tap[tail][2];
+    __sync_synchronize();
+    s_midi_tap_tail = (uint8_t)((tail + 1) % MIDI_TAP_SIZE);
     return len;
 }
 
@@ -198,10 +204,12 @@ static bool s_ads_present = false;
 static i2c_port_t s_ads_port = I2C_NUM_1;
 
 static void queue_btn_event(uint8_t btn, uint8_t kind) {
-    uint8_t next = (s_evt_head + 1) % BTN_EVT_QUEUE_SIZE;
+    uint8_t head = s_evt_head;
+    uint8_t next = (uint8_t)((head + 1) % BTN_EVT_QUEUE_SIZE);
     if (next != s_evt_tail) {
-        s_evt_queue[s_evt_head].btn = btn;
-        s_evt_queue[s_evt_head].kind = kind;
+        s_evt_queue[head].btn = btn;
+        s_evt_queue[head].kind = kind;
+        __sync_synchronize();
         s_evt_head = next;
     }
 }
@@ -374,15 +382,19 @@ static inline void set_mux_channel(uint8_t ch) {
 
 static void scan_keys_and_buttons(uint32_t now_ms) {
     uint16_t gpio0 = 0xFFFF, gpio1 = 0xFFFF;
+    bool mcp0_ok = false, mcp1_ok = false;
     if (s_mcp0_present) {
-        i2c_read_reg16(I2C_NUM_0, MCP_ADDR_0, MCP_GPIOA, &gpio0);
+        mcp0_ok = (i2c_read_reg16(I2C_NUM_0, MCP_ADDR_0, MCP_GPIOA, &gpio0) == ESP_OK);
     }
     if (s_mcp1_present) {
-        i2c_read_reg16(I2C_NUM_0, MCP_ADDR_1, MCP_GPIOA, &gpio1);
+        mcp1_ok = (i2c_read_reg16(I2C_NUM_0, MCP_ADDR_1, MCP_GPIOA, &gpio1) == ESP_OK);
     }
 
-    // 1. Scan 28 chromatic keys
+    // 1. Scan 28 chromatic keys (skip any MCP whose I2C read failed so a bus
+    //    hiccup never generates phantom Note-On/Off events).
     for (uint8_t i = 0; i < CYNTHIA_NUM_KEYS; i++) {
+        if (key_pins[i].mcp == MCP_ADDR_0 && !mcp0_ok) continue;
+        if (key_pins[i].mcp == MCP_ADDR_1 && !mcp1_ok) continue;
         uint16_t g = (key_pins[i].mcp == MCP_ADDR_0) ? gpio0 : gpio1;
         bool pressed = ((g & (1 << key_pins[i].pin)) == 0); // Active low
 
@@ -411,28 +423,35 @@ static void scan_keys_and_buttons(uint32_t now_ms) {
         }
     }
 
-    // 2. Scan 4 MCP Buttons (0x20 PA4..PA7)
+    // 2. Scan 4 MCP Buttons (0x20 PA4..PA7) with debounce (skip if MCP0 read failed)
     uint8_t btn_mask = 0;
-    for (uint8_t b = 0; b < 4; b++) {
-        bool pressed = ((gpio0 & (1 << btn_pins[b].pin)) == 0); // Active low
-        if (pressed) btn_mask |= (1 << b);
-
-        if (pressed != s_mcp_btn_state[b]) {
-            s_mcp_btn_state[b] = pressed;
-            if (pressed) {
-                s_btn_press_time[b] = now_ms;
-                s_btn_long_fired[b] = false;
-            } else {
-                if (!s_btn_long_fired[b]) {
-                    queue_btn_event(b, 0); // Short press
+    if (mcp0_ok) {
+        for (uint8_t b = 0; b < 4; b++) {
+            bool pressed = ((gpio0 & (1 << btn_pins[b].pin)) == 0); // Active low
+            if (pressed != s_mcp_btn_state[b]) {
+                if (now_ms - s_mcp_btn_debounce[b] >= DEBOUNCE_MS) {
+                    s_mcp_btn_debounce[b] = now_ms;
+                    s_mcp_btn_state[b] = pressed;
+                    if (pressed) {
+                        s_btn_press_time[b] = now_ms;
+                        s_btn_long_fired[b] = false;
+                    } else {
+                        if (!s_btn_long_fired[b]) {
+                            queue_btn_event(b, 0); // Short press
+                        }
+                    }
+                }
+            } else if (pressed && !s_btn_long_fired[b]) {
+                if (now_ms - s_btn_press_time[b] >= LONG_PRESS_MS) {
+                    s_btn_long_fired[b] = true;
+                    queue_btn_event(b, 1); // Long press
                 }
             }
-        } else if (pressed && !s_btn_long_fired[b]) {
-            if (now_ms - s_btn_press_time[b] >= LONG_PRESS_MS) {
-                s_btn_long_fired[b] = true;
-                queue_btn_event(b, 1); // Long press
-            }
+            if (s_mcp_btn_state[b]) btn_mask |= (1 << b);
         }
+    } else {
+        // Preserve previous button mask on I2C read error
+        btn_mask |= (s_btn_state & 0x0F);
     }
 
     // 3. Scan Joystick Button with debounce and long-press detection
@@ -629,10 +648,13 @@ uint8_t cynthia_get_buttons(void) {
 }
 
 bool cynthia_get_button_event(uint8_t *btn_idx, uint8_t *kind) {
-    if (s_evt_head == s_evt_tail) return false;
-    if (btn_idx) *btn_idx = s_evt_queue[s_evt_tail].btn;
-    if (kind) *kind = s_evt_queue[s_evt_tail].kind;
-    s_evt_tail = (s_evt_tail + 1) % BTN_EVT_QUEUE_SIZE;
+    uint8_t tail = s_evt_tail;
+    if (s_evt_head == tail) return false;
+    __sync_synchronize();
+    if (btn_idx) *btn_idx = s_evt_queue[tail].btn;
+    if (kind) *kind = s_evt_queue[tail].kind;
+    __sync_synchronize();
+    s_evt_tail = (uint8_t)((tail + 1) % BTN_EVT_QUEUE_SIZE);
     return true;
 }
 
@@ -651,6 +673,15 @@ void cynthia_get_debug_status(uint32_t *out_loops, uint32_t *out_ads_reads, uint
     if (out_ads_reads) *out_ads_reads = s_ads_read_count;
     if (out_ads_present) *out_ads_present = s_ads_present ? 1 : 0;
     if (out_ads_port) *out_ads_port = (uint8_t)s_ads_port;
+}
+
+// Direct write onto the C-owned ESP-IDF I2C master driver (port 0 or 1).
+// Avoids Python machine.I2C calling i2c_driver_delete()/i2c_driver_install()
+// while Core 0 is actively polling MCP23017/ADS1115 on the same buses.
+int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len) {
+    if (port > 1 || buf == NULL || len == 0) return -1;
+    esp_err_t ret = i2c_master_write_to_device((i2c_port_t)port, addr, buf, len, pdMS_TO_TICKS(50));
+    return (ret == ESP_OK) ? 0 : (int)ret;
 }
 
 #endif // ESP_PLATFORM

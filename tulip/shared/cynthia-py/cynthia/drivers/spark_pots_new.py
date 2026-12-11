@@ -417,6 +417,8 @@ class Driver:
         # angle means nothing - the same trap as the header readout). The
         # runtime pushes these with set_led_levels().
         self._led_level = [0.0] * NUM_POTS
+        # Per-LED red end-stop glow expiry (ticks_ms) when rotated past 0% / 100%.
+        self._led_limit_until = [0] * NUM_POTS
         # Rotation not yet turned into a delta (inside the deadband), in turns.
         self._resid = [0.0] * NUM_POTS
         # Deadband state: narrow bar while a turn is under way, wide bar once
@@ -1957,15 +1959,41 @@ class Driver:
             return
         self._anim_phase = 0
 
+    def flash_led_limit(self, pot, ms=220):
+        """Glow pot `pot`'s LED red for `ms` ms (rotated past 0% or 100%)."""
+        if 0 <= pot < NUM_POTS:
+            self._led_limit_until[pot] = time.ticks_add(time.ticks_ms(), int(ms))
+            if self._led_mode != "manual":
+                self._update_leds()
+
     def _update_leds(self):
         """Drive the strip from the pushed levels. Only rewrite on change."""
         if not self._leds:
             return
         if self._anim_phase:
             return      # the boot sweep owns the strip until it finishes
+        now = time.ticks_ms()
         changed = False
         max_l = self._led_max
         for i in range(len(self._leds)):
+            # End-stop feedback: glow red while the user pushes past 0% or 100%.
+            lim_until = self._led_limit_until[i] if i < NUM_POTS else 0
+            if lim_until and _ticks_diff(lim_until, now) > 0:
+                r = int(max_l * 255.0 + 0.5)
+                if r < 16:
+                    r = 16
+                key = -1 - r
+                if i < NUM_POTS and self._led_byte[i] == key:
+                    continue
+                rgb = (r, 0, 0, 0) if self._led_bpp >= 4 else (r, 0, 0)
+                self._leds[i] = rgb
+                if i < NUM_POTS:
+                    self._led_byte[i] = key
+                changed = True
+                continue
+            if lim_until:
+                self._led_limit_until[i] = 0
+
             v = self._led_level[i] if i < NUM_POTS else 0.0
             level = v * max_l
             if level < 0.0:
@@ -2026,9 +2054,10 @@ class Driver:
         elif v > 1.0:
             v = 1.0
         self._led_max = v
-        # force a rewrite: the epsilon test would otherwise swallow the change
+        # force a rewrite: the byte gate would otherwise swallow the change
         for i in range(NUM_POTS):
             self._led_shown[i] = None
+            self._led_byte[i] = None
         if self._led_mode != "manual":
             self._update_leds()
         return self._led_max

@@ -149,17 +149,23 @@ class SH1106:
         # overwrites page 0). The dirty-page test above is where the win is - a
         # knob turn touches one or two pages - and the extra command
         # transactions cost nothing measurable next to 128 bytes of data.
-        for page in pages:
-            self._write_cmd(
-                0xB0 | page,  # Set page address
-                0x00 | (_COL_OFFSET & 0x0F),  # Lower column address
-                0x10 | ((_COL_OFFSET >> 4) & 0x0F),  # Upper column address
-            )
-            o = page * WIDTH
-            try:
-                self.i2c.writevto(self.addr, (b'\x40', memoryview(buf)[o:o + WIDTH]))
-            except (AttributeError, TypeError):
-                self.i2c.writeto(self.addr, bytes([_DATA]) + buf[o:o + WIDTH])
+        try:
+            for page in pages:
+                self._write_cmd(
+                    0xB0 | page,  # Set page address
+                    0x00 | (_COL_OFFSET & 0x0F),  # Lower column address
+                    0x10 | ((_COL_OFFSET >> 4) & 0x0F),  # Upper column address
+                )
+                o = page * WIDTH
+                try:
+                    self.i2c.writevto(self.addr, (b'\x40', memoryview(buf)[o:o + WIDTH]))
+                except (AttributeError, TypeError):
+                    self.i2c.writeto(self.addr, bytes([_DATA]) + buf[o:o + WIDTH])
+        except OSError:
+            # Transient I2C bus hiccup (e.g. contention with ADS1115 on I2C1):
+            # leave _shadow stale so the next paint retries cleanly instead of
+            # aborting the UI poll.
+            return
         self.pages_total += len(pages)
         self.show_calls += 1
         self.show_us_total += time.ticks_diff(time.ticks_us(), t0)
@@ -169,7 +175,6 @@ class SH1106:
             for page in pages:
                 o = page * WIDTH
                 sh[o:o + WIDTH] = buf[o:o + WIDTH]
-
     # --- framebuf passthrough methods ---
 
     def fill(self, col):

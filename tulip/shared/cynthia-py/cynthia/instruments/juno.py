@@ -217,6 +217,26 @@ class JunoInstrument:
             return POT_NAMES[channel]
         return "Pot %d" % channel
 
+    def pot_display(self, channel, value=None):
+        """Discrete display info for stepped/boolean parameters, or None.
+
+        Returns (label, step_idx, num_steps) for discrete parameters so the
+        header overlay shows e.g. 'ON'/'OFF' or '0'..'3' with segmented step
+        markers instead of raw percentages. Returns None for continuous params.
+        """
+        if self.patch is None:
+            return None
+        if channel == 1:
+            on = bool(self.patch.saw)
+            return ("ON" if on else "OFF", 1 if on else 0, 2)
+        if channel == 3:
+            hpf = int(getattr(self.patch, "hpf", 0))
+            if hpf < 0:
+                hpf = 0
+            elif hpf > 3:
+                hpf = 3
+            return (str(hpf), hpf, 4)
+        return None
     def get_pot(self, channel):
         """Current 0..1 value of the parameter `channel` drives, or None.
 

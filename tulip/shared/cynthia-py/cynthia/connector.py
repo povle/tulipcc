@@ -15,18 +15,50 @@
 # monitor, and the raw slot GPIOs.
 
 import machine
+import tulip
 from . import pins
 
-# Shared machine.I2C instances, created lazily (both buses reach both slots).
+# Shared I2C bus instances, created lazily (both buses reach both slots).
 _i2c_buses = {}
 
 
-def i2c_bus(bus, scl, sda, freq=400000):
-    """Return the shared machine.I2C for `bus`, creating it on first use."""
-    if bus not in _i2c_buses:
-        _i2c_buses[bus] = machine.I2C(bus, scl=machine.Pin(scl), sda=machine.Pin(sda), freq=freq)
-    return _i2c_buses[bus]
+class _CynthiaI2C:
+    """Thin machine.I2C-compatible wrapper around tulip.cynthia_i2c_write().
 
+    On CYNTHIA, cynthia_input_task (Core 0) already installs and actively polls
+    I2C_NUM_0 (MCP23017) and I2C_NUM_1 (ADS1115). Constructing machine.I2C(0/1)
+    from Python re-initializes the peripheral mid-flight, risking bus lockups
+    and panics. Using the C-owned driver shares ESP-IDF's per-port mutex cleanly.
+    """
+    def __init__(self, port):
+        self._port = int(port)
+        self._page_buf = bytearray(129)
+
+    def writeto(self, addr, buf):
+        tulip.cynthia_i2c_write(self._port, addr, buf)
+
+    def writevto(self, addr, bufs):
+        # Fast zero-alloc path for SH1106 (1-byte prefix + 128-byte page)
+        if len(bufs) == 2 and len(bufs[0]) == 1 and len(bufs[1]) == 128:
+            pb = self._page_buf
+            pb[0] = bufs[0][0]
+            pb[1:129] = bufs[1]
+            tulip.cynthia_i2c_write(self._port, addr, pb)
+            return
+        tulip.cynthia_i2c_write(self._port, addr, b"".join(bytes(b) for b in bufs))
+
+    def scan(self):
+        return []
+
+
+def i2c_bus(bus, scl, sda, freq=400000):
+    """Return the shared I2C handle for `bus`, creating it on first use."""
+    if bus not in _i2c_buses:
+        if hasattr(tulip, "cynthia_i2c_write"):
+            _i2c_buses[bus] = _CynthiaI2C(bus)
+        else:
+            _i2c_buses[bus] = machine.I2C(bus, scl=machine.Pin(scl), sda=machine.Pin(sda), freq=freq)
+    return _i2c_buses[bus]
 
 class Slot:
     """One daughterboard connector (slot 0 = DB_1, slot 1 = DB_2)."""

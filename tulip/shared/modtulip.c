@@ -785,6 +785,7 @@ extern void cynthia_pots_set_config(float deadband_still, float deadband_move,
                                     int mux_settle_us, int adc_settle_us,
                                     int single_pot, int paused);
 extern void cynthia_pots_reset_travel(void);
+extern int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len);
 extern uint32_t cynthia_mic_record(uint32_t seconds);
 extern uint32_t cynthia_mic_len(void);
 extern const int16_t *cynthia_mic_ptr(void);
@@ -854,6 +855,7 @@ static inline void cynthia_pots_set_config(float deadband_still, float deadband_
     (void)adc_settle_us; (void)single_pot; (void)paused;
 }
 static inline void cynthia_pots_reset_travel(void) {}
+static inline int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len) { (void)port; (void)addr; (void)buf; (void)len; return -1; }
 static inline uint32_t cynthia_mic_record(uint32_t seconds) { (void)seconds; return 0; }
 static inline uint32_t cynthia_mic_len(void) { return 0; }
 static inline const int16_t *cynthia_mic_ptr(void) { return NULL; }
@@ -1113,6 +1115,19 @@ STATIC mp_obj_t tulip_cynthia_pots_reset_travel(void) {
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_reset_travel_obj, tulip_cynthia_pots_reset_travel);
+
+STATIC mp_obj_t tulip_cynthia_i2c_write(mp_obj_t port_obj, mp_obj_t addr_obj, mp_obj_t buf_obj) {
+    int port = mp_obj_get_int(port_obj);
+    int addr = mp_obj_get_int(addr_obj);
+    mp_buffer_info_t bi;
+    mp_get_buffer_raise(buf_obj, &bi, MP_BUFFER_READ);
+    int rc = cynthia_i2c_write((uint8_t)port, (uint8_t)addr, (const uint8_t *)bi.buf, (uint32_t)bi.len);
+    if (rc != 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_3(tulip_cynthia_i2c_write_obj, tulip_cynthia_i2c_write);
 
 // The captured audio as 16-bit signed little-endian mono, ready to hand
 // straight to amy.load_sample_bytes.
@@ -2378,6 +2393,7 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_stats), MP_ROM_PTR(&tulip_cynthia_pots_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_config), MP_ROM_PTR(&tulip_cynthia_pots_config_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_reset_travel), MP_ROM_PTR(&tulip_cynthia_pots_reset_travel_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_i2c_write), MP_ROM_PTR(&tulip_cynthia_i2c_write_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_record), MP_ROM_PTR(&tulip_cynthia_mic_record_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_bytes), MP_ROM_PTR(&tulip_cynthia_mic_bytes_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_info), MP_ROM_PTR(&tulip_cynthia_mic_info_obj) },
