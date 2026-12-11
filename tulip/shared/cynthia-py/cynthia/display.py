@@ -134,6 +134,17 @@ class SH1106:
         """
         t0 = time.ticks_us()
         buf = self.buffer
+        # Fast non-blocking Core-0 path: stage the 1024-byte framebuffer (~15 us
+        # on Core 1) and let the Core-0 task diff dirty pages and push them over
+        # I2C without stalling MicroPython, pot updates, or filter sweeps.
+        if hasattr(tulip, "cynthia_display_flush") and hasattr(self.i2c, "_port"):
+            try:
+                tulip.cynthia_display_flush(self.i2c._port, self.addr, buf, bool(force))
+                self.show_calls += 1
+                self.show_us_total += time.ticks_diff(time.ticks_us(), t0)
+                return
+            except OSError:
+                return
         sh = self._shadow
         if force or sh is None:
             pages = range(8)                     # first frame: send everything

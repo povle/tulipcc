@@ -149,6 +149,21 @@ static uint8_t tulip_render_hook_chain(uint16_t osc, SAMPLE *buf, uint16_t len) 
     return tulip_user_render_hook(osc, buf, len);
 }
 #endif
+#ifdef CYNTHIA
+extern void cynthia_pots_audio_tick(void);
+static void cynthia_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len) {
+    if (bus == 0) {
+        cynthia_pots_audio_tick();
+    }
+#ifdef TULIP_USER_C_DSP
+    extern void tulip_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len);
+    tulip_bus_postprocess_hook(bus, buf, len);
+#else
+    (void)buf;
+    (void)len;
+#endif
+}
+#endif
 #endif
 
 #ifdef AMYBOARD_VCV
@@ -518,7 +533,9 @@ void run_amy(uint8_t midi_out_pin) {
     amy_config.amy_external_overload_hook = tulip_amy_overload_hook;
     extern void tulip_amy_sequencer_hook(uint32_t tick_count);
     amy_config.amy_external_sequencer_hook = tulip_amy_sequencer_hook;
-#ifdef TULIP_USER_C_DSP
+#if defined(CYNTHIA)
+    amy_config.amy_external_bus_postprocess_hook = cynthia_bus_postprocess_hook;
+#elif defined(TULIP_USER_C_DSP)
     extern void tulip_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len);
     amy_config.amy_external_bus_postprocess_hook = tulip_bus_postprocess_hook;
 #endif

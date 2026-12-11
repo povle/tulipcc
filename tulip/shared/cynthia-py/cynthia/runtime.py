@@ -81,6 +81,10 @@ _POT_NAME_KEYS = [
 # value for that parameter at every patch/instrument change.
 _rel_pots = False
 _pot_pos = [0.5] * 16
+# Bitmask of physical pots currently bound directly in C (Core-0 pot scan ->
+# 172 Hz audio-block smoother -> AMY voices). Python still mirrors state for
+# UI/LEDs/save, but skips redundant wire-string amy.send() on those channels.
+_c_bound_pots = 0
 # Diagnostic: only these physical pots are applied (None = all). Lets you
 # isolate one pot without touching the knob map, e.g. set_solo_pots([0]).
 _active_pots = None
@@ -102,9 +106,10 @@ def set_solo_pots(pots):
         _active_pots = None
     else:
         _active_pots = set(int(p) for p in pots)
+    if _rel_pots:
+        _seed_pot_positions()
     print("cynthia: active pots =", "all" if _active_pots is None else sorted(_active_pots))
     return _active_pots
-
 
 def active_pots():
     return _active_pots
@@ -287,6 +292,18 @@ def _seed_pot_positions():
         kn = surface.knobs()
     except Exception:
         kn = []
+    global _c_bound_pots
+    _c_bound_pots = 0
+    has_bind = hasattr(tulip, "cynthia_pots_bind") and hasattr(tulip, "cynthia_pots_clear_binds")
+    if has_bind:
+        try:
+            tulip.cynthia_pots_clear_binds()
+        except Exception:
+            has_bind = False
+    drv = _pot_driver() if has_bind else None
+    c_bg = bool(getattr(drv, "_c_bg", False)) if drv is not None else False
+    rev_parity = getattr(drv, "_reverse_parity", None) if drv is not None else None
+    bind_fn = getattr(_engine, "pot_c_binding", None) if _engine is not None else None
     for ch in range(16):
         target = _knob_map[ch] if ch < len(_knob_map) else ch
         v = None
@@ -297,8 +314,23 @@ def _seed_pot_positions():
                 v = None
         if v is None:
             v = kn[ch] if ch < len(kn) else 0.5
-        _pot_pos[ch] = _clamp01(v)
-
+        p0 = _clamp01(v)
+        _pot_pos[ch] = p0
+        if has_bind and c_bg and bind_fn is not None:
+            if _active_pots is not None and ch not in _active_pots:
+                continue
+            try:
+                spec = bind_fn(target)
+            except Exception:
+                spec = None
+            if spec is not None:
+                kind, synth_id, osc_off, aux, alpha = spec
+                sign = -1 if (rev_parity is not None and (ch & 1) == rev_parity) else 1
+                try:
+                    tulip.cynthia_pots_bind(ch, kind, synth_id, osc_off, sign, p0, aux, alpha)
+                    _c_bound_pots |= (1 << ch)
+                except Exception:
+                    pass
 
 # Scratch for the LED levels, so pushing them every poll allocates nothing.
 _LED_SCRATCH = [0.0] * 16
@@ -370,7 +402,11 @@ def _apply_knob_deltas(now):
             mark_dirty()
             continue
         _pot_pos[ch] = p
-        _engine.update_pot(target, p)
+        if (_c_bound_pots & (1 << ch)) and hasattr(_engine, "sync_pot_local") \
+                and _engine.sync_pot_local(target, p):
+            pass
+        else:
+            _engine.update_pot(target, p)
         _last_knob_ch = target
         _last_knob_src = ch
         _last_knob_time = now
@@ -891,8 +927,14 @@ def attach_current(name):
 
 def stop():
     """Stop the poll loop and the running sketch (PLAY -> BROWSER)."""
-    global _engine, _sketch_mod, _seq, _running, _name, _patch_provider
+    global _engine, _sketch_mod, _seq, _running, _name, _patch_provider, _c_bound_pots
     _running = False
+    _c_bound_pots = 0
+    if hasattr(tulip, "cynthia_pots_clear_binds"):
+        try:
+            tulip.cynthia_pots_clear_binds()
+        except Exception:
+            pass
     # Disarm BEFORE clearing the sequence: with the poll gone there is nothing to
     # feed the watchdog, and a legitimately stopped poll must not look like a
     # hung one (that would reboot the board every time the user left PLAY).
@@ -912,7 +954,6 @@ def stop():
     _sketch_mod = None
     _patch_provider = None
     _name = None
-
 
 def current():
     """Name of the loaded instrument, or None."""
@@ -2973,6 +3014,8 @@ def _select_current_patch_list_item():
             data = load_patch(_name, idx)
             if data and "state" in data:
                 _engine.load_patch_state(data["state"])
+                _arm_pot_pickup()
+                _push_led_levels()
                 print("cynthia: loaded user patch %d (%s)" % (idx, name))
     else:
         set_patch(idx)

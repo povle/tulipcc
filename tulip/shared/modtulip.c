@@ -771,7 +771,7 @@ extern bool cynthia_pots_start(void);
 extern void cynthia_pots_stop(void);
 extern bool cynthia_pots_running(void);
 extern int cynthia_pots_sweep(const uint8_t *addrs, int n, uint16_t *out0, uint16_t *out1, int settle_us, int mux_settle_us);
-extern uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns);
+extern uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns, float *resids_turns);
 extern void cynthia_pots_get_pot(int idx, uint16_t *raw0, uint16_t *raw1,
                                  uint16_t *used0, uint16_t *used1,
                                  int16_t *sd0, int16_t *sd1,
@@ -785,7 +785,11 @@ extern void cynthia_pots_set_config(float deadband_still, float deadband_move,
                                     int mux_settle_us, int adc_settle_us,
                                     int single_pot, int paused);
 extern void cynthia_pots_reset_travel(void);
+extern void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, int osc_off,
+                                    int sign, float init_val, float aux, float alpha);
+extern void cynthia_pots_clear_binds(void);
 extern int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len);
+extern int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force);
 extern uint32_t cynthia_mic_record(uint32_t seconds);
 extern uint32_t cynthia_mic_len(void);
 extern const int16_t *cynthia_mic_ptr(void);
@@ -830,7 +834,7 @@ static inline bool cynthia_pots_start(void) { return false; }
 static inline void cynthia_pots_stop(void) {}
 static inline bool cynthia_pots_running(void) { return false; }
 static inline int cynthia_pots_sweep(const uint8_t *addrs, int n, uint16_t *out0, uint16_t *out1, int settle_us, int mux_settle_us) { (void)addrs; (void)n; (void)out0; (void)out1; (void)settle_us; (void)mux_settle_us; return -1; }
-static inline uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns) { (void)angles_01; (void)deltas_turns; return 0; }
+static inline uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns, float *resids_turns) { (void)angles_01; (void)deltas_turns; (void)resids_turns; return 0; }
 static inline void cynthia_pots_get_pot(int idx, uint16_t *raw0, uint16_t *raw1,
                                         uint16_t *used0, uint16_t *used1,
                                         int16_t *sd0, int16_t *sd1,
@@ -855,7 +859,14 @@ static inline void cynthia_pots_set_config(float deadband_still, float deadband_
     (void)adc_settle_us; (void)single_pot; (void)paused;
 }
 static inline void cynthia_pots_reset_travel(void) {}
+static inline void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, int osc_off,
+                                           int sign, float init_val, float aux, float alpha) {
+    (void)pot_idx; (void)kind; (void)synth_id; (void)osc_off;
+    (void)sign; (void)init_val; (void)aux; (void)alpha;
+}
+static inline void cynthia_pots_clear_binds(void) {}
 static inline int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len) { (void)port; (void)addr; (void)buf; (void)len; return -1; }
+static inline int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force) { (void)port; (void)addr; (void)buf; (void)len; (void)force; return -1; }
 static inline uint32_t cynthia_mic_record(uint32_t seconds) { (void)seconds; return 0; }
 static inline uint32_t cynthia_mic_len(void) { return 0; }
 static inline const int16_t *cynthia_mic_ptr(void) { return NULL; }
@@ -1030,26 +1041,32 @@ STATIC mp_obj_t tulip_cynthia_pots_stop(void) {
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_stop_obj, tulip_cynthia_pots_stop);
 
-// poll(angles_list, deltas_list) -> bitmask of pots with non-zero delta.
+// poll(angles_list, deltas_list[, resids_list]) -> bitmask of pots with non-zero delta.
 // Atomically drains the Core-0 C background scanner's accumulated turns.
-STATIC mp_obj_t tulip_cynthia_pots_poll(mp_obj_t angles_obj, mp_obj_t deltas_obj) {
-    size_t na = 0, nd = 0;
-    mp_obj_t *ao, *do_;
-    float angles[16], deltas[16];
-
-    mp_obj_get_array(angles_obj, &na, &ao);
-    mp_obj_get_array(deltas_obj, &nd, &do_);
-    if (na < 16 || nd < 16) {
-        mp_raise_ValueError(MP_ERROR_TEXT("pots_poll: need two 16-item lists"));
-    }
-    uint32_t mask = cynthia_pots_poll(angles, deltas);
-    for (int i = 0; i < 16; i++) {
-        ao[i] = mp_obj_new_float(angles[i]);
-        do_[i] = mp_obj_new_float(deltas[i]);
+// Accepts either Python lists or float array('f', ...) buffers (zero-alloc).
+STATIC mp_obj_t tulip_cynthia_pots_poll(size_t n_args, const mp_obj_t *args) {
+    float angles[16], deltas[16], resids[16];
+    uint32_t mask = cynthia_pots_poll(angles, deltas, n_args >= 3 ? resids : NULL);
+    for (size_t a = 0; a < n_args; a++) {
+        const float *src = (a == 0) ? angles : (a == 1) ? deltas : resids;
+        mp_buffer_info_t bi;
+        if (mp_get_buffer(args[a], &bi, MP_BUFFER_WRITE) && bi.len >= 16 * sizeof(float)) {
+            memcpy(bi.buf, src, 16 * sizeof(float));
+        } else {
+            size_t n = 0;
+            mp_obj_t *items = NULL;
+            mp_obj_get_array(args[a], &n, &items);
+            if (n < 16) {
+                mp_raise_ValueError(MP_ERROR_TEXT("pots_poll: need 16-item buffers"));
+            }
+            for (int i = 0; i < 16; i++) {
+                items[i] = mp_obj_new_float(src[i]);
+            }
+        }
     }
     return mp_obj_new_int_from_uint(mask);
 }
-STATIC MP_DEFINE_CONST_FUN_OBJ_2(tulip_cynthia_pots_poll_obj, tulip_cynthia_pots_poll);
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_pots_poll_obj, 2, 3, tulip_cynthia_pots_poll);
 
 STATIC mp_obj_t tulip_cynthia_pots_pot_info(mp_obj_t idx_obj) {
     int idx = mp_obj_get_int(idx_obj);
@@ -1116,6 +1133,26 @@ STATIC mp_obj_t tulip_cynthia_pots_reset_travel(void) {
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_reset_travel_obj, tulip_cynthia_pots_reset_travel);
 
+STATIC mp_obj_t tulip_cynthia_pots_bind(size_t n_args, const mp_obj_t *args) {
+    int pot_idx = mp_obj_get_int(args[0]);
+    int kind = mp_obj_get_int(args[1]);
+    int synth_id = (n_args > 2) ? mp_obj_get_int(args[2]) : 1;
+    int osc_off = (n_args > 3) ? mp_obj_get_int(args[3]) : 0;
+    int sign = (n_args > 4) ? mp_obj_get_int(args[4]) : 1;
+    float init_val = (n_args > 5) ? mp_obj_get_float(args[5]) : 0.0f;
+    float aux = (n_args > 6) ? mp_obj_get_float(args[6]) : 0.0f;
+    float alpha = (n_args > 7) ? mp_obj_get_float(args[7]) : 0.35f;
+    cynthia_pots_bind_param(pot_idx, kind, synth_id, osc_off, sign, init_val, aux, alpha);
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_pots_bind_obj, 2, 8, tulip_cynthia_pots_bind);
+
+STATIC mp_obj_t tulip_cynthia_pots_clear_binds(void) {
+    cynthia_pots_clear_binds();
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_clear_binds_obj, tulip_cynthia_pots_clear_binds);
+
 STATIC mp_obj_t tulip_cynthia_i2c_write(mp_obj_t port_obj, mp_obj_t addr_obj, mp_obj_t buf_obj) {
     int port = mp_obj_get_int(port_obj);
     int addr = mp_obj_get_int(addr_obj);
@@ -1128,6 +1165,23 @@ STATIC mp_obj_t tulip_cynthia_i2c_write(mp_obj_t port_obj, mp_obj_t addr_obj, mp
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_3(tulip_cynthia_i2c_write_obj, tulip_cynthia_i2c_write);
+
+// Non-blocking Core-0 SH1106 display flush: stages the 1024-byte framebuffer
+// and wakes the Core-0 flush task (~15 us on Core 1 instead of 6-26 ms I2C).
+STATIC mp_obj_t tulip_cynthia_display_flush(size_t n_args, const mp_obj_t *args) {
+    int port = mp_obj_get_int(args[0]);
+    int addr = mp_obj_get_int(args[1]);
+    mp_buffer_info_t bi;
+    mp_get_buffer_raise(args[2], &bi, MP_BUFFER_READ);
+    bool force = (n_args >= 4) ? mp_obj_is_true(args[3]) : false;
+    int rc = cynthia_display_flush((uint8_t)port, (uint8_t)addr,
+                                   (const uint8_t *)bi.buf, (uint32_t)bi.len, force);
+    if (rc != 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_display_flush_obj, 3, 4, tulip_cynthia_display_flush);
 
 // The captured audio as 16-bit signed little-endian mono, ready to hand
 // straight to amy.load_sample_bytes.
@@ -2393,7 +2447,10 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_stats), MP_ROM_PTR(&tulip_cynthia_pots_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_config), MP_ROM_PTR(&tulip_cynthia_pots_config_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_reset_travel), MP_ROM_PTR(&tulip_cynthia_pots_reset_travel_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_bind), MP_ROM_PTR(&tulip_cynthia_pots_bind_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_clear_binds), MP_ROM_PTR(&tulip_cynthia_pots_clear_binds_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_i2c_write), MP_ROM_PTR(&tulip_cynthia_i2c_write_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_display_flush), MP_ROM_PTR(&tulip_cynthia_display_flush_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_record), MP_ROM_PTR(&tulip_cynthia_mic_record_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_bytes), MP_ROM_PTR(&tulip_cynthia_mic_bytes_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_info), MP_ROM_PTR(&tulip_cynthia_mic_info_obj) },

@@ -265,6 +265,37 @@ class JunoInstrument:
         except (TypeError, ValueError):
             return None
 
+    def pot_c_binding(self, channel):
+        """Optional direct C audio-block binding for smooth zero-lag sweeps.
+
+        Returns (kind, synth_id, osc_off, aux, alpha) for cynthia_pots_bind(),
+        or None when the channel should go through Python update_pot() only.
+          kind 1 = Juno VCF cutoff (aux = 0.75 * vcf_kbd)
+          kind 2 = Juno VCF resonance
+          kind 3 = Juno VCF LFO depth
+        """
+        if self.patch is None:
+            return None
+        ctl_osc = getattr(self.patch, "ctl_osc", 0)
+        if channel == 7:
+            return (1, SYNTH, ctl_osc, 0.75 * float(self.patch.vcf_kbd), 0.35)
+        if channel == 8:
+            return (2, SYNTH, ctl_osc, 0.0, 0.35)
+        if channel == 5:
+            return (3, SYNTH, ctl_osc, 0.0, 0.35)
+        return None
+
+    def sync_pot_local(self, channel, value):
+        """Update local patch mirror without re-sending wire AMY commands
+        (used when the C audio-block smoother already applied the value)."""
+        if self.patch is None or channel < 0 or channel >= len(POT_MAP_16):
+            return False
+        param = POT_MAP_16[channel]
+        if param is not None and hasattr(self.patch, param):
+            setattr(self.patch, param, value)
+            return True
+        return False
+
     def update_pot(self, channel, value):
         """Update a pot by channel (0-15). Handles Juno-specific mapping
         matching InstrumentJuno.cpp updatePot()."""

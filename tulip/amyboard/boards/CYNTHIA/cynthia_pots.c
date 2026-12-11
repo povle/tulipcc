@@ -57,6 +57,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_task.h"
+#include "amy.h"
+extern uint16_t *voice_to_base_osc;
 #endif
 
 #define POTS_NUM 16
@@ -72,8 +74,8 @@
 #define POTS_CENTER_HI 623
 #define POTS_AGREE_DEG 12.0f
 
-#define POTS_STILL_DB_DEFAULT 3.0f
-#define POTS_MOVE_DB_DEFAULT 2.0f
+#define POTS_STILL_DB_DEFAULT 2.5f
+#define POTS_MOVE_DB_DEFAULT 0.6f
 #define POTS_IDLE_MS 200
 #define POTS_GLITCH_FLOOR_DEG 45.0f
 #define POTS_GLITCH_DPS 6000.0f
@@ -145,6 +147,68 @@ typedef struct {
 
 static pots_tracker_t s_tr;
 static bool s_tr_inited = false;
+
+// ---------------------------------------------------------------------------
+// Direct C smooth parameter bindings (Core-0 pot scan -> 172 Hz audio-block
+// smoother -> AMY synth voices, bypassing Core-1 MicroPython latency & jitter).
+//
+// Python configures a binding for a physical pot when an instrument/patch
+// loads or when the knob map changes. Core 0's 200+ Hz pot task feeds every
+// sub-degree delta straight into the binding's target, and the audio-block
+// hook (called every 5.8 ms at 44.1 kHz / 256 samples) exponentially smooths
+// current -> target and writes AMY's synth[osc] coefficients directly.
+//
+// Python still receives the same accumulated deltas via cynthia_pots_poll() so
+// the UI, LEDs, end-stop glow, and patch state stay 100% in sync; it simply
+// skips the redundant slow wire-string amy.send() for bound pots.
+// ---------------------------------------------------------------------------
+typedef enum {
+    POT_BIND_NONE = 0,
+    POT_BIND_JUNO_VCF_FREQ = 1, // filter_logfreq_coefs[0] = logfreq_of_freq(13 * 2^(0.0938*127*v + 0.75*kbd))
+    POT_BIND_JUNO_VCF_RES  = 2, // resonance = 0.7 * 2^(4 * v)
+    POT_BIND_JUNO_VCF_LFO  = 3, // filter_logfreq_coefs[5] = 1.25 * v
+} pot_bind_kind_t;
+
+typedef struct {
+    uint8_t kind;        // pot_bind_kind_t
+    uint8_t synth;       // AMY synth index (e.g. 1 for Juno)
+    uint8_t osc_offset;  // voice-relative osc (e.g. 0 for Juno ctl_osc)
+    int8_t  sign;        // +1 or -1 (matches spark_pots_new reverse_parity)
+    float   target;      // clamped 0..1 target updated by Core-0 pot scanner
+    float   current;     // smoothed 0..1 value written to AMY each audio block
+    float   aux;         // extra constant (e.g. 0.75 * vcf_kbd for Juno VCF)
+    float   alpha;       // per-block EMA factor in (0, 1]; 0.35 => tau ~ 13 ms
+    bool    dirty;       // true while current != target
+} pot_bind_t;
+
+static pot_bind_t s_binds[POTS_NUM];
+static volatile uint32_t s_bind_mask = 0;
+
+static inline void pots_apply_bind_delta_locked(int idx, float delta_deg) {
+    if (!(s_bind_mask & (1U << idx))) return;
+    pot_bind_t *b = &s_binds[idx];
+    if (b->kind == POT_BIND_NONE) return;
+    float v = b->target + ((float)b->sign) * (delta_deg / 360.0f);
+    if (v < 0.0f) v = 0.0f;
+    else if (v > 1.0f) v = 1.0f;
+    if (v != b->target) {
+        b->target = v;
+        b->dirty = true;
+    }
+}
+
+// Pure math helper for host tests and ESP32-S3 audio-block smoothing.
+// Advances `cur` toward `tgt` by `alpha` (snapping when within 1e-4) and
+// computes the Juno parameter value.
+float cynthia_pots_smooth_step(float cur, float tgt, float alpha, bool *done) {
+    float diff = tgt - cur;
+    if (fabsf(diff) <= 1e-4f || alpha >= 1.0f) {
+        if (done) *done = true;
+        return tgt;
+    }
+    if (done) *done = false;
+    return cur + alpha * diff;
+}
 
 // --- Pure math (compiled identically on ESP32-S3 and host tests) ---
 
@@ -353,6 +417,7 @@ static void pots_update_one_locked(int i, uint16_t raw0, uint16_t raw1,
         p->resid_deg = 0.0f;
         p->moving = true;
         p->last_emit_ms = now_ms;
+        pots_apply_bind_delta_locked(i, d);
     } else {
         p->resid_deg = d;
         if (p->moving && (uint32_t)(now_ms - p->last_emit_ms) >= POTS_IDLE_MS) {
@@ -707,9 +772,10 @@ int cynthia_pots_sweep(const uint8_t *addrs, int n, uint16_t *out0, uint16_t *ou
     return pots_sweep_hw(addrs, n, out0, out1, NULL, NULL, settle_us, mux_settle_us);
 }
 
-// Atomically read all 16 angles (0..1) and drain accumulated turns for Python.
+// Atomically read all 16 angles (0..1), drain accumulated turns, and (optionally)
+// copy sub-deadband residuals (in turns) for LED feedback.
 // Returns bitmask of pots with non-zero delta.
-uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns) {
+uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns, float *resids_turns) {
     uint32_t mask = 0;
     taskENTER_CRITICAL(&s_pots_mux);
     for (int i = 0; i < POTS_NUM; i++) {
@@ -722,6 +788,9 @@ uint32_t cynthia_pots_poll(float *angles_01, float *deltas_turns) {
             mask |= (1U << i);
         } else {
             deltas_turns[i] = 0.0f;
+        }
+        if (resids_turns) {
+            resids_turns[i] = p->resid_deg / 360.0f;
         }
     }
     taskEXIT_CRITICAL(&s_pots_mux);
@@ -788,6 +857,109 @@ void cynthia_pots_reset_travel(void) {
     }
     s_tr.glitches = 0;
     taskEXIT_CRITICAL(&s_pots_mux);
+}
+
+// Configure or clear a direct C audio-block binding for physical pot `pot_idx`.
+// kind=0 clears the binding.
+void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, int osc_off,
+                             int sign, float init_val, float aux, float alpha) {
+    if (pot_idx < 0 || pot_idx >= POTS_NUM) return;
+    if (init_val < 0.0f) init_val = 0.0f;
+    else if (init_val > 1.0f) init_val = 1.0f;
+    if (alpha <= 0.0f) alpha = 0.35f;
+    else if (alpha > 1.0f) alpha = 1.0f;
+    taskENTER_CRITICAL(&s_pots_mux);
+    pot_bind_t *b = &s_binds[pot_idx];
+    if (kind <= 0) {
+        b->kind = POT_BIND_NONE;
+        b->dirty = false;
+        s_bind_mask &= ~(1U << pot_idx);
+    } else {
+        b->kind = (uint8_t)kind;
+        b->synth = (uint8_t)synth_id;
+        b->osc_offset = (uint8_t)osc_off;
+        b->sign = (sign < 0) ? -1 : 1;
+        b->target = init_val;
+        b->current = init_val;
+        b->aux = aux;
+        b->alpha = alpha;
+        b->dirty = false;
+        s_bind_mask |= (1U << pot_idx);
+    }
+    taskEXIT_CRITICAL(&s_pots_mux);
+}
+
+void cynthia_pots_clear_binds(void) {
+    taskENTER_CRITICAL(&s_pots_mux);
+    memset(s_binds, 0, sizeof(s_binds));
+    s_bind_mask = 0;
+    taskEXIT_CRITICAL(&s_pots_mux);
+}
+
+// Audio-block smoother (called once per 256-sample block, 172.3 Hz at 44.1 kHz,
+// from AMY's bus 0 postprocess hook on the render thread — zero locks with AMY
+// render since we ARE on the audio render thread right before the next block's
+// hold_and_modify()).
+void cynthia_pots_audio_tick(void) {
+    uint32_t mask = s_bind_mask;
+    if (!mask || voice_to_base_osc == NULL) return;
+
+    for (int i = 0; i < POTS_NUM; i++) {
+        if (!(mask & (1U << i))) continue;
+
+        uint8_t kind, synth_id, osc_off;
+        float val, aux;
+        taskENTER_CRITICAL(&s_pots_mux);
+        pot_bind_t *b = &s_binds[i];
+        if (!b->dirty || b->kind == POT_BIND_NONE) {
+            taskEXIT_CRITICAL(&s_pots_mux);
+            continue;
+        }
+        bool done = false;
+        b->current = cynthia_pots_smooth_step(b->current, b->target, b->alpha, &done);
+        if (done) b->dirty = false;
+        kind = b->kind;
+        synth_id = b->synth;
+        osc_off = b->osc_offset;
+        val = b->current;
+        aux = b->aux;
+        taskEXIT_CRITICAL(&s_pots_mux);
+
+        uint16_t voices[MAX_VOICES_PER_INSTRUMENT];
+        int nv = instrument_get_num_voices(synth_id, voices);
+        if (nv <= 0) continue;
+
+        // Compute the mapped AMY value once, then apply to every voice's osc.
+        float mapped = 0.0f;
+        if (kind == POT_BIND_JUNO_VCF_FREQ) {
+            // Matches amy/juno.py update_vcf():
+            // hz = 13.0 * 2^(0.0938 * 127 * val + aux), where aux = 0.75 * vcf_kbd
+            float hz = 13.0f * exp2f(11.9126f * val + aux);
+            mapped = logfreq_of_freq(hz);
+        } else if (kind == POT_BIND_JUNO_VCF_RES) {
+            // Matches amy/juno.py to_resonance(): 0.7 * 2^(4.0 * val)
+            mapped = 0.7f * exp2f(4.0f * val);
+        } else if (kind == POT_BIND_JUNO_VCF_LFO) {
+            // Matches amy/juno.py update_vcf(): 1.25 * val
+            mapped = 1.25f * val;
+        } else {
+            continue;
+        }
+
+        for (int v = 0; v < nv; v++) {
+            uint16_t base = voice_to_base_osc[voices[v]];
+            if (AMY_IS_UNSET(base)) continue;
+            uint16_t osc = (uint16_t)(base + osc_off);
+            if (osc >= AMY_OSCS || synth[osc] == NULL) continue;
+            if (kind == POT_BIND_JUNO_VCF_FREQ) {
+                synth[osc]->filter_logfreq_coefs[COEF_CONST] = mapped;
+            } else if (kind == POT_BIND_JUNO_VCF_RES) {
+                synth[osc]->resonance = mapped;
+            } else if (kind == POT_BIND_JUNO_VCF_LFO) {
+                synth[osc]->filter_logfreq_coefs[COEF_MOD0] = mapped;
+            }
+        }
+    }
 }
 
 #else // Host unit test accessors (non-ESP_PLATFORM)

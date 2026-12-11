@@ -48,6 +48,7 @@
 # scan path, paced by the caller (never busy-loop).
 
 import machine
+import array
 import time
 
 NUM_POTS = 16
@@ -262,8 +263,8 @@ LED_TIMING = (300, 900, 600, 600)
 # did not, because there the real movement swamps it. Measured: 2 deg gave 58%
 # emitted-per-travel on a slow turn against 93% on a fast one. 4 deg is above
 # the noise and still half the lag of the still bar.
-DELTA_DEADBAND_DEG = 3.0
-DELTA_DEADBAND_MOVING_DEG = 2.0
+DELTA_DEADBAND_DEG = 2.5
+DELTA_DEADBAND_MOVING_DEG = 0.6
 MOVING_HOLD_SCANS = 4
 
 # Rotation per scan that no hand can produce: 90 deg in a 20ms scan is 12.5
@@ -480,8 +481,11 @@ class Driver:
         # Core-0 C background scanner state (see _start_c_sweep / poll).
         self._c_bg = False
         self._c_tulip = None
-        self._c_deltas = [0.0] * NUM_POTS
-        self._c_angles = [0.0] * NUM_POTS
+        # Contiguous float32 buffers: cynthia_pots_poll writes them via memcpy
+        # with zero MicroPython heap allocation per poll.
+        self._c_deltas = array.array('f', [0.0] * NUM_POTS)
+        self._c_angles = array.array('f', [0.0] * NUM_POTS)
+        self._c_resids = array.array('f', [0.0] * NUM_POTS)
         self._c_sweep = None
     # --- lifecycle ---
 
@@ -1154,23 +1158,24 @@ class Driver:
         if self._c_bg and self._c_tulip is not None:
             # Core-0 C task scans all 16 pots continuously at ~200-250 Hz,
             # completely decoupled from Core-1 OLED I2C flushes and Python VM
-            # overhead. Here we just drain its pre-accumulated turns (~25 us).
-            mask = self._c_tulip.cynthia_pots_poll(self._c_angles, self._c_deltas)
+            # overhead. Here we drain its pre-accumulated turns + residuals
+            # into preallocated float arrays (~15 us, zero allocation).
+            mask = self._c_tulip.cynthia_pots_poll(
+                self._c_angles, self._c_deltas, self._c_resids)
             rev = self._reverse_parity
+            angles = self._c_angles
+            vals = self.values
             for i in range(NUM_POTS):
-                self.values[i] = self._c_angles[i]
+                vals[i] = angles[i]
             if mask:
+                deltas = self._c_deltas
                 for i in range(NUM_POTS):
                     if mask & (1 << i):
-                        turns = self._c_deltas[i]
+                        turns = deltas[i]
                         if rev is not None and (i & 1) == rev:
                             turns = -turns
                         self._delta[i] += turns
                         self._has_delta = True
-            t_led = time.ticks_us()
-            if self._leds and self._led_mode != "manual":
-                self._update_leds()
-            self._leds_ms = time.ticks_diff(time.ticks_us(), t_led) / 1000.0
             return
         period = self._scan_period_ms
         if period is None:
@@ -2042,8 +2047,12 @@ class Driver:
 
     def led_residual(self, i):
         """Rotation sitting inside the deadband for pot `i`, in turns (0..1)."""
-        if self._c_bg and self._c_tulip is not None:
-            return self._c_tulip.cynthia_pots_pot_info(i)[7] / 360.0
+        if self._c_bg:
+            r = self._c_resids[i]
+            rev = self._reverse_parity
+            if rev is not None and (i & 1) == rev:
+                r = -r
+            return r
         return self._resid[i]
 
     def set_led_max(self, v):

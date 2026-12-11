@@ -23,7 +23,11 @@ _buf = bytearray(3)
 # (upstream API), so we snapshot lazily and cache on change.
 _last_msg = None
 _last_bytes = None
-
+# Per-controller dedupe for joystick pitch bend and CC1: previously a single
+# _last_msg variable was shared between pitch_bend() and cc(1), so alternating
+# calls every poll defeated dedupe and sent 192 redundant MIDI messages/sec!
+_last_pb = None
+_last_cc = {}
 # Keyboard defaults (§6)
 # Optional taps that observe every message this bus emits (§16). Used by
 # ble_midi to mirror internal controls to a host. A list rather than a single
@@ -164,6 +168,7 @@ def all_notes_off(ch=None):
 
 def pitch_bend(value, ch=None):
     """value -1.0..1.0 -> 14-bit pitch bend (0xE0), center = 0x2000."""
+    global _last_pb
     if ch is None:
         ch = _channel
     # +0.5 rounds instead of truncating: truncation put the neutral stick at
@@ -172,6 +177,10 @@ def pitch_bend(value, ch=None):
     v = int((max(-1.0, min(1.0, value)) + 1.0) * 8191.5 + 0.5)
     if v > 16383:
         v = 16383
+    key = ((ch & 0x0F) << 14) | v
+    if key == _last_pb:
+        return
+    _last_pb = key
     _buf[0] = 0xE0 | (ch & 0x0F)
     _buf[1] = v & 0x7F
     _buf[2] = (v >> 7) & 0x7F
@@ -182,11 +191,16 @@ def cc(controller, value, ch=None):
     """Send a Control Change (joystick Y -> CC1 modulation, etc.)."""
     if ch is None:
         ch = _channel
+    c = controller & 0x7F
+    v = max(0, min(127, int(value)))
+    k = ((ch & 0x0F) << 7) | c
+    if _last_cc.get(k) == v:
+        return
+    _last_cc[k] = v
     _buf[0] = 0xB0 | (ch & 0x0F)
-    _buf[1] = controller & 0x7F
-    _buf[2] = max(0, min(127, int(value)))
+    _buf[1] = c
+    _buf[2] = v
     inject()
-
 
 def program_change(program, ch=None):
     """Patch navigation rides MIDI too (§12): emit Program Change so it goes

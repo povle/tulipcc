@@ -28,6 +28,7 @@ int8_t cynthia_get_octave_shift(void);
 void cynthia_set_octave_shift(int8_t shift);
 void cynthia_get_debug_status(uint32_t *out_loops, uint32_t *out_ads_reads, uint8_t *out_ads_present, uint8_t *out_ads_port);
 int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len);
+int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force);
 #ifdef __cplusplus
 }
 #endif

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_task.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
 #include "esp_log.h"
@@ -682,6 +683,111 @@ int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t l
     if (port > 1 || buf == NULL || len == 0) return -1;
     esp_err_t ret = i2c_master_write_to_device((i2c_port_t)port, addr, buf, len, pdMS_TO_TICKS(50));
     return (ret == ESP_OK) ? 0 : (int)ret;
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking Core-0 SH1106 display flush.
+//
+// Pushing 2-8 pages of a 128x64 SH1106 over 400kHz I2C takes 6-26 ms. Doing
+// that synchronously from Core 1's UI poll stalled MicroPython (and every pot
+// parameter update, MIDI bend/CC, and LED write) for the entire transfer.
+//
+// Here Core 1 copies the 1024-byte framebuffer into a staging slot under a
+// spinlock (~15 us) and notifies a low-priority Core-0 task. The Core-0 task
+// diffs against its shadow copy and sends only dirty pages over ESP-IDF's
+// per-port mutex-serialized I2C master driver (which shares I2C1 cleanly with
+// cynthia_input_task's ADS1115 reads). Latest-frame-wins: if Python paints
+// again while a flush is in flight, the staging slot is overwritten in place
+// with zero backlog and zero Core-1 blocking.
+// ---------------------------------------------------------------------------
+#define DISP_WIDTH 128
+#define DISP_PAGES 8
+#define DISP_FB_BYTES (DISP_WIDTH * DISP_PAGES)
+#define DISP_COL_OFFSET 2
+
+static portMUX_TYPE s_disp_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_disp_task = NULL;
+static uint8_t s_disp_stage[DISP_FB_BYTES];
+static uint8_t s_disp_shadow[DISP_FB_BYTES];
+static bool s_disp_has_shadow = false;
+static bool s_disp_pending = false;
+static bool s_disp_force = false;
+static uint8_t s_disp_port = 1;
+static uint8_t s_disp_addr = 0x3C;
+
+static void cynthia_disp_task(void *arg) {
+    (void)arg;
+    static uint8_t work[DISP_FB_BYTES];
+    static uint8_t page_tx[DISP_WIDTH + 1];
+    page_tx[0] = 0x40;
+
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (;;) {
+            uint8_t port, addr;
+            bool force;
+            taskENTER_CRITICAL(&s_disp_mux);
+            if (!s_disp_pending) {
+                taskEXIT_CRITICAL(&s_disp_mux);
+                break;
+            }
+            memcpy(work, s_disp_stage, DISP_FB_BYTES);
+            port = s_disp_port;
+            addr = s_disp_addr;
+            force = s_disp_force;
+            s_disp_pending = false;
+            s_disp_force = false;
+            taskEXIT_CRITICAL(&s_disp_mux);
+
+            for (uint8_t page = 0; page < DISP_PAGES; page++) {
+                uint32_t off = (uint32_t)page * DISP_WIDTH;
+                if (!force && s_disp_has_shadow &&
+                    memcmp(work + off, s_disp_shadow + off, DISP_WIDTH) == 0) {
+                    continue;
+                }
+                // SH1106 has no horizontal addressing mode; set page + col per page.
+                // All 3 commands go in a single 4-byte I2C transaction (control=0x00
+                // + 3 command bytes), saving 2 START/STOP cycles per dirty page.
+                uint8_t cmd[4] = {
+                    0x00,
+                    (uint8_t)(0xB0 | page),
+                    (uint8_t)(0x00 | (DISP_COL_OFFSET & 0x0F)),
+                    (uint8_t)(0x10 | ((DISP_COL_OFFSET >> 4) & 0x0F)),
+                };
+                if (i2c_master_write_to_device((i2c_port_t)port, addr, cmd, 4, pdMS_TO_TICKS(50)) != ESP_OK) {
+                    // Leave shadow untouched for this page so next flush retries it.
+                    continue;
+                }
+                memcpy(page_tx + 1, work + off, DISP_WIDTH);
+                if (i2c_master_write_to_device((i2c_port_t)port, addr, page_tx, DISP_WIDTH + 1, pdMS_TO_TICKS(50)) == ESP_OK) {
+                    memcpy(s_disp_shadow + off, work + off, DISP_WIDTH);
+                }
+            }
+            s_disp_has_shadow = true;
+        }
+    }
+}
+
+int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force) {
+    if (port > 1 || buf == NULL || len != DISP_FB_BYTES) return -1;
+    if (s_disp_task == NULL) {
+        BaseType_t ok = xTaskCreatePinnedToCore(
+            cynthia_disp_task, "cynthia_disp", 3072, NULL,
+            ESP_TASK_PRIO_MIN + 1, &s_disp_task, 0);
+        if (ok != pdPASS) {
+            s_disp_task = NULL;
+            return -2;
+        }
+    }
+    taskENTER_CRITICAL(&s_disp_mux);
+    memcpy(s_disp_stage, buf, DISP_FB_BYTES);
+    s_disp_port = port;
+    s_disp_addr = addr;
+    if (force) s_disp_force = true;
+    s_disp_pending = true;
+    taskEXIT_CRITICAL(&s_disp_mux);
+    xTaskNotifyGive(s_disp_task);
+    return 0;
 }
 
 #endif // ESP_PLATFORM
