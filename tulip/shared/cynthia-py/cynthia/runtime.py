@@ -1754,9 +1754,11 @@ _JOY_HOLD = 0.14        # must stay past this to keep repeating (hysteresis)
 _JOY_RELEASE = 0.10     # must come back inside this to re-arm
 _JOY_INITIAL_MS = 300   # delay before first auto-repeat after a fresh push
 _JOY_REPEAT_MS = 165    # steady, consistent auto-repeat cadence while held
+_JOY_REL_MS = 70        # sustained neutral time required to clear latched dir
 
-_joy_dir = [0, 0]       # latched direction per axis (-1, 0, +1)
-_joy_next = [0, 0]      # ticks_ms of the next auto-repeat per axis
+_joy_dir = [0, 0]        # latched direction per axis (-1, 0, +1)
+_joy_next = [0, 0]       # ticks_ms of the next auto-repeat per axis
+_joy_rel_since = [0, 0]  # ticks_ms when axis entered release zone (0 = not in)
 # After a screen change the stick must return near centre once before it can
 # step again. Otherwise opening a screen while the stick is deflected (e.g. the
 # hold-down gesture that opens local settings) immediately scrolls the cursor.
@@ -1768,15 +1770,16 @@ def _joy_axis(i, v, now, repeat_ms=_JOY_REPEAT_MS):
 
     Returns -1/0/+1; non-zero only on a fresh deflection or a steady grid-locked
     auto-repeat. Uses hysteresis (_JOY_DEAD engage vs _JOY_HOLD hold vs
-    _JOY_RELEASE release) so ADC jitter near the edge can never bounce the
-    direction latch and cause erratic speedups or stalls while scrolling lists.
+    _JOY_RELEASE release) PLUS a 70ms release debounce (_JOY_REL_MS): a single
+    transient dip to center can NEVER reset `_joy_dir` and cause a sudden
+    double-step speedup or pause while holding the stick.
     """
+    off = v - 0.5
     if not _joy_armed[i]:
-        if abs(v - 0.5) <= _JOY_RELEASE:
+        if abs(off) <= _JOY_RELEASE:
             _joy_armed[i] = True
         return 0
     cur = _joy_dir[i]
-    off = v - 0.5
     thresh = _JOY_HOLD if cur != 0 else _JOY_DEAD
     d = 0
     if off > thresh:
@@ -1784,9 +1787,17 @@ def _joy_axis(i, v, now, repeat_ms=_JOY_REPEAT_MS):
     elif off < -thresh:
         d = -1
     if d == 0:
-        if abs(off) <= _JOY_RELEASE:
-            _joy_dir[i] = 0
+        if cur != 0:
+            if abs(off) <= _JOY_RELEASE:
+                if _joy_rel_since[i] == 0:
+                    _joy_rel_since[i] = now
+                elif time.ticks_diff(now, _joy_rel_since[i]) >= _JOY_REL_MS:
+                    _joy_dir[i] = 0
+                    _joy_rel_since[i] = 0
+            else:
+                _joy_rel_since[i] = 0
         return 0
+    _joy_rel_since[i] = 0
     if d != cur:
         _joy_dir[i] = d
         _joy_next[i] = time.ticks_add(now, _JOY_INITIAL_MS)
@@ -1806,13 +1817,13 @@ def _joy_axis(i, v, now, repeat_ms=_JOY_REPEAT_MS):
 def _joy_reset():
     """Forget latched directions and require a neutral stick before stepping."""
     _joy_dir[0] = _joy_dir[1] = 0
+    _joy_rel_since[0] = _joy_rel_since[1] = 0
     _joy_armed[0] = _joy_armed[1] = False
     _menu_knob_reset()
     _sync_bind_suppress()
     # Immediately re-center pitch bend on menu open/close transitions so a
     # stick deflected during a click/long-press never leaves the synth bent.
     midi.pitch_bend(0.0)
-
 
 def _handle_joystick_menu(jx, jy):
     """Step the grid cursor: up/down = row, left/right = slot (pages included)."""
@@ -1849,9 +1860,13 @@ def _handle_joystick_patch_list(jx, jy):
     # forth while the stick is held, which is never what the user wants.
     # Dominant-axis gate: when scrolling vertically (|dy| > |dx|), ignore
     # accidental horizontal thumb drift so tab-switches never interrupt scroll.
+    # Always update both axes so state timers stay fresh; only act on the
+    # dominant axis (and keep Y active whenever Y is already latched).
     ax = abs(jx - 0.5)
     ay = abs(jy - 0.5)
-    dx = _joy_axis(0, jx, now, repeat_ms=0) if ax >= ay else 0
+    dx_raw = _joy_axis(0, jx, now, repeat_ms=0)
+    dy_raw = _joy_axis(1, jy, now)
+    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
     if dx < 0 and _patch_list_user:
         _patch_list_user = False
         _patch_list_cursor = 0
@@ -1863,7 +1878,7 @@ def _handle_joystick_patch_list(jx, jy):
         _rebuild_patch_list()
         changed = True
 
-    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
+    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
     count = len(_patch_list_items)
     if dy and count > 0:
         # Match every other list screen: stick UP (+1) moves cursor up (-1).
@@ -2415,7 +2430,9 @@ def _handle_joystick_settings(jx, jy):
 
     ax = abs(jx - 0.5)
     ay = abs(jy - 0.5)
-    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
+    dy_raw = _joy_axis(1, jy, now)
+    dx_raw = _joy_axis(0, jx, now)
+    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
     if dy:
         new_row = _settings_row - dy
         if new_row < 0:
@@ -2426,7 +2443,7 @@ def _handle_joystick_settings(jx, jy):
             _settings_row = new_row
             changed = True
 
-    dx = _joy_axis(0, jx, now) if ax > ay else 0
+    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
     if dx and 0 <= _settings_row < len(rows):
         key, kind, _lk = rows[_settings_row]
         if kind != "back":
@@ -3175,7 +3192,9 @@ def _handle_joystick_pots(jx, jy):
 
     ax = abs(jx - 0.5)
     ay = abs(jy - 0.5)
-    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
+    dy_raw = _joy_axis(1, jy, now)
+    dx_raw = _joy_axis(0, jx, now)
+    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
     if dy:
         new_sel = _pots_sel - dy
         if new_sel < 0:
@@ -3186,7 +3205,7 @@ def _handle_joystick_pots(jx, jy):
             _pots_sel = new_sel
             changed = True
 
-    dx = _joy_axis(0, jx, now) if ax > ay else 0
+    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
     if dx:
         tgt = (_knob_map[_pots_sel] + dx) % 16
         _knob_map[_pots_sel] = tgt
@@ -3248,6 +3267,7 @@ def _draw_pots_ui(disp):
 
 _patch_list_active = False
 _patch_list_cursor = 0
+_patch_list_scroll = 0
 _patch_list_user = False       # False = ROM patches, True = user patches
 _patch_list_items = []          # [(idx, name), ...]
 _save_menu_active = False
@@ -3403,10 +3423,14 @@ def _draw_patch_list_ui(disp):
     start_y = 20
     row_w = 124 if count > visible_lines else 128
 
-    scroll_offset = 0
-    if _patch_list_cursor >= visible_lines:
-        scroll_offset = _patch_list_cursor - visible_lines + 1
-
+    global _patch_list_scroll
+    if _patch_list_cursor < _patch_list_scroll:
+        _patch_list_scroll = _patch_list_cursor
+    elif _patch_list_cursor >= _patch_list_scroll + visible_lines:
+        _patch_list_scroll = _patch_list_cursor - visible_lines + 1
+    if _patch_list_scroll > max(0, count - visible_lines):
+        _patch_list_scroll = max(0, count - visible_lines)
+    scroll_offset = _patch_list_scroll
     for i in range(visible_lines):
         item_idx = scroll_offset + i
         if item_idx >= count:
@@ -4041,7 +4065,9 @@ def _handle_joystick_local(jx, jy):
 
     ax = abs(jx - 0.5)
     ay = abs(jy - 0.5)
-    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
+    dy_raw = _joy_axis(1, jy, now)
+    dx_raw = _joy_axis(0, jx, now)
+    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
     if dy:
         new_row = _local_row - dy
         if new_row < 0:
@@ -4052,7 +4078,7 @@ def _handle_joystick_local(jx, jy):
             _local_row = new_row
             changed = True
 
-    dx = _joy_axis(0, jx, now) if ax > ay else 0
+    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
     if dx and 0 <= _local_row < len(rows):
         if _local_step_current(dx):
             return

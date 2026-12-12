@@ -235,17 +235,48 @@ static esp_err_t i2c_read_reg16(i2c_port_t port, uint8_t addr, uint8_t reg, uint
 
 static esp_err_t ads_write_config_port(i2c_port_t port, uint16_t config) {
     uint8_t data[3] = { ADS_REG_CONFIG, (uint8_t)(config >> 8), (uint8_t)(config & 0xFF) };
-    return i2c_master_write_to_device(port, ADS_ADDR, data, 3, pdMS_TO_TICKS(10));
+    return i2c_master_write_to_device(port, ADS_ADDR, data, 3, pdMS_TO_TICKS(25));
+}
+
+static esp_err_t ads_read_reg16_be(i2c_port_t port, uint8_t reg, uint16_t *val) {
+    uint8_t data[2] = {0, 0};
+    esp_err_t ret = i2c_master_write_read_device(port, ADS_ADDR, &reg, 1, data, 2, pdMS_TO_TICKS(25));
+    if (ret == ESP_OK) {
+        *val = ((uint16_t)data[0] << 8) | data[1];
+    }
+    return ret;
 }
 
 static esp_err_t ads_read_conversion_port(i2c_port_t port, int16_t *val) {
-    uint8_t reg = ADS_REG_CONVERT;
-    uint8_t data[2] = {0, 0};
-    esp_err_t ret = i2c_master_write_read_device(port, ADS_ADDR, &reg, 1, data, 2, pdMS_TO_TICKS(10));
+    uint16_t u = 0;
+    esp_err_t ret = ads_read_reg16_be(port, ADS_REG_CONVERT, &u);
     if (ret == ESP_OK) {
-        *val = (int16_t)(((uint16_t)data[0] << 8) | data[1]);
+        *val = (int16_t)u;
     }
     return ret;
+}
+
+// Start a single-shot ADS1115 conversion on `mux`, wait for the OS ready bit
+// (bit 15 == 1 in config reg) so we NEVER read stale data from the previously
+// sampled channel (e.g. X=0.50 leaking into Y when I2C1 is shared with OLED
+// or when a 2-tick FreeRTOS delay wakes after 1.01ms < 1.28ms conversion).
+static bool ads_read_channel_checked(i2c_port_t port, uint16_t mux, int16_t *out_raw) {
+    uint16_t cfg = ADS_OS_SINGLE | mux | ADS_PGA_4_096V | ADS_MODE_SINGLE | ADS_DR_860SPS | ADS_CQUE_NONE;
+    if (ads_write_config_port(port, cfg) != ESP_OK) {
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(3)); // guarantees >= 2.0ms (> 1.3ms max at 860 SPS)
+    for (int tries = 0; tries < 5; tries++) {
+        uint16_t st = 0;
+        if (ads_read_reg16_be(port, ADS_REG_CONFIG, &st) != ESP_OK) {
+            return false;
+        }
+        if (st & ADS_OS_SINGLE) {
+            return ads_read_conversion_port(port, out_raw) == ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    return false;
 }
 
 static void mcp_init(i2c_port_t port, uint8_t addr) {
@@ -540,43 +571,54 @@ static void read_pot_mux(uint8_t pot_idx) {
     }
 }
 
+static inline float median3f(float a, float b, float c) {
+    if (a > b) { float t = a; a = b; b = t; }
+    if (b > c) { float t = b; b = c; c = t; }
+    if (a > b) { float t = a; a = b; b = t; }
+    return b;
+}
+
+static float s_joy_y_hist[3] = {0.5f, 0.5f, 0.5f};
+static float s_joy_x_hist[3] = {0.5f, 0.5f, 0.5f};
+static uint8_t s_joy_y_hi = 0, s_joy_x_hi = 0;
+
 static void read_joystick_axes(void) {
     if (!s_ads_present) return;
 
-    // Joystick Y (AIN0 = ADC_A_1)
-    uint16_t cfg = ADS_OS_SINGLE | ADS_MUX_AIN0 | ADS_PGA_4_096V | ADS_MODE_SINGLE | ADS_DR_860SPS | ADS_CQUE_NONE;
-    ads_write_config_port(s_ads_port, cfg);
-    vTaskDelay(pdMS_TO_TICKS(2));
-
     int16_t raw = 0;
-    if (ads_read_conversion_port(s_ads_port, &raw) == ESP_OK) {
+    // Joystick Y (AIN0 = ADC_A_1)
+    if (ads_read_channel_checked(s_ads_port, ADS_MUX_AIN0, &raw)) {
         if (raw < 0) raw = 0;
         float norm = ((float)raw * 0.125f / 1000.0f) / 4.096f;
         if (norm > 1.0f) norm = 1.0f;
         if (norm < 0.0f) norm = 0.0f;
         if (!s_first_joy_y_read) {
+            s_joy_y_hist[0] = s_joy_y_hist[1] = s_joy_y_hist[2] = norm;
             s_joy_y = norm;
             s_first_joy_y_read = true;
         } else {
-            s_joy_y = JOY_EMA_ALPHA * norm + (1.0f - JOY_EMA_ALPHA) * s_joy_y;
+            s_joy_y_hist[s_joy_y_hi] = norm;
+            s_joy_y_hi = (uint8_t)((s_joy_y_hi + 1) % 3);
+            float med = median3f(s_joy_y_hist[0], s_joy_y_hist[1], s_joy_y_hist[2]);
+            s_joy_y = JOY_EMA_ALPHA * med + (1.0f - JOY_EMA_ALPHA) * s_joy_y;
         }
     }
 
     // Joystick X (AIN1 = ADC_B_1)
-    cfg = ADS_OS_SINGLE | ADS_MUX_AIN1 | ADS_PGA_4_096V | ADS_MODE_SINGLE | ADS_DR_860SPS | ADS_CQUE_NONE;
-    ads_write_config_port(s_ads_port, cfg);
-    vTaskDelay(pdMS_TO_TICKS(2));
-
-    if (ads_read_conversion_port(s_ads_port, &raw) == ESP_OK) {
+    if (ads_read_channel_checked(s_ads_port, ADS_MUX_AIN1, &raw)) {
         if (raw < 0) raw = 0;
         float norm = ((float)raw * 0.125f / 1000.0f) / 4.096f;
         if (norm > 1.0f) norm = 1.0f;
         if (norm < 0.0f) norm = 0.0f;
         if (!s_first_joy_x_read) {
+            s_joy_x_hist[0] = s_joy_x_hist[1] = s_joy_x_hist[2] = norm;
             s_joy_x = norm;
             s_first_joy_x_read = true;
         } else {
-            s_joy_x = JOY_EMA_ALPHA * norm + (1.0f - JOY_EMA_ALPHA) * s_joy_x;
+            s_joy_x_hist[s_joy_x_hi] = norm;
+            s_joy_x_hi = (uint8_t)((s_joy_x_hi + 1) % 3);
+            float med = median3f(s_joy_x_hist[0], s_joy_x_hist[1], s_joy_x_hist[2]);
+            s_joy_x = JOY_EMA_ALPHA * med + (1.0f - JOY_EMA_ALPHA) * s_joy_x;
         }
     }
 }
@@ -617,8 +659,8 @@ void cynthia_input_task(void *pvParameters) {
             }
         }
 
-        // 3. Joystick scan at ~30Hz
-        if (now_ms - last_joy_poll >= 33) {
+        // 3. Joystick scan at ~40Hz
+        if (now_ms - last_joy_poll >= 25) {
             read_joystick_axes();
             last_joy_poll = now_ms;
         }
@@ -783,6 +825,10 @@ static void cynthia_disp_task(void *arg) {
                 if (i2c_master_write_to_device((i2c_port_t)port, addr, page_tx, DISP_WIDTH + 1, pdMS_TO_TICKS(50)) == ESP_OK) {
                     memcpy(s_disp_shadow + off, work + off, DISP_WIDTH);
                 }
+                // Yield 1ms between dirty pages so cynthia_input_task's ADS1115
+                // joystick reads on the shared I2C1 bus never starve during a
+                // full-screen list scroll flush.
+                vTaskDelay(pdMS_TO_TICKS(1));
             }
             s_disp_has_shadow = true;
         }
