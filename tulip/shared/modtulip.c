@@ -789,6 +789,12 @@ extern void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, int osc
                                     int sign, float init_val, float aux, float alpha);
 extern void cynthia_pots_clear_binds(void);
 extern void cynthia_pots_set_bind_suppress(uint32_t mask);
+extern void cynthia_seq_set_step(int idx, const uint8_t *notes, int count);
+extern void cynthia_seq_clear_all(void);
+extern void cynthia_seq_set_params(int bpm, int length, float spq, int gate_pct, int velocity, int channel);
+extern void cynthia_seq_start(void);
+extern void cynthia_seq_stop(void);
+extern void cynthia_seq_status(bool *playing, int8_t *play_step, uint32_t *gen);
 extern int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len);
 extern int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force);
 extern uint32_t cynthia_mic_record(uint32_t seconds);
@@ -872,6 +878,18 @@ static inline void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, 
 }
 static inline void cynthia_pots_clear_binds(void) {}
 static inline void cynthia_pots_set_bind_suppress(uint32_t mask) { (void)mask; }
+static inline void cynthia_seq_set_step(int idx, const uint8_t *notes, int count) { (void)idx; (void)notes; (void)count; }
+static inline void cynthia_seq_clear_all(void) {}
+static inline void cynthia_seq_set_params(int bpm, int length, float spq, int gate_pct, int velocity, int channel) {
+    (void)bpm; (void)length; (void)spq; (void)gate_pct; (void)velocity; (void)channel;
+}
+static inline void cynthia_seq_start(void) {}
+static inline void cynthia_seq_stop(void) {}
+static inline void cynthia_seq_status(bool *playing, int8_t *play_step, uint32_t *gen) {
+    if (playing) *playing = false;
+    if (play_step) *play_step = -1;
+    if (gen) *gen = 0;
+}
 static inline int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len) { (void)port; (void)addr; (void)buf; (void)len; return -1; }
 static inline int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force) { (void)port; (void)addr; (void)buf; (void)len; (void)force; return -1; }
 static inline uint32_t cynthia_mic_record(uint32_t seconds) { (void)seconds; return 0; }
@@ -1169,6 +1187,64 @@ STATIC mp_obj_t tulip_cynthia_pots_set_bind_suppress(mp_obj_t mask_obj) {
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(tulip_cynthia_pots_set_bind_suppress_obj, tulip_cynthia_pots_set_bind_suppress);
+STATIC mp_obj_t tulip_cynthia_seq_set_step(mp_obj_t idx_obj, mp_obj_t notes_obj) {
+    int idx = mp_obj_get_int(idx_obj);
+    size_t n = 0;
+    mp_obj_t *items = NULL;
+    mp_obj_get_array(notes_obj, &n, &items);
+    uint8_t buf[6];
+    if (n > 6) n = 6;
+    for (size_t i = 0; i < n; i++) {
+        buf[i] = (uint8_t)(mp_obj_get_int(items[i]) & 0x7F);
+    }
+    cynthia_seq_set_step(idx, buf, (int)n);
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_2(tulip_cynthia_seq_set_step_obj, tulip_cynthia_seq_set_step);
+
+STATIC mp_obj_t tulip_cynthia_seq_clear_all(void) {
+    cynthia_seq_clear_all();
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_seq_clear_all_obj, tulip_cynthia_seq_clear_all);
+
+STATIC mp_obj_t tulip_cynthia_seq_set_params(size_t n_args, const mp_obj_t *args) {
+    int bpm = mp_obj_get_int(args[0]);
+    int length = mp_obj_get_int(args[1]);
+    float spq = mp_obj_get_float(args[2]);
+    int gate_pct = mp_obj_get_int(args[3]);
+    int velocity = mp_obj_get_int(args[4]);
+    int channel = (n_args > 5) ? mp_obj_get_int(args[5]) : 0;
+    cynthia_seq_set_params(bpm, length, spq, gate_pct, velocity, channel);
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_seq_set_params_obj, 5, 6, tulip_cynthia_seq_set_params);
+
+STATIC mp_obj_t tulip_cynthia_seq_start(void) {
+    cynthia_seq_start();
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_seq_start_obj, tulip_cynthia_seq_start);
+
+STATIC mp_obj_t tulip_cynthia_seq_stop(void) {
+    cynthia_seq_stop();
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_seq_stop_obj, tulip_cynthia_seq_stop);
+
+STATIC mp_obj_t tulip_cynthia_seq_status(void) {
+    bool playing = false;
+    int8_t play_step = -1;
+    uint32_t gen = 0;
+    cynthia_seq_status(&playing, &play_step, &gen);
+    mp_obj_t items[3] = {
+        mp_obj_new_bool(playing),
+        mp_obj_new_int(play_step),
+        mp_obj_new_int_from_uint(gen),
+    };
+    return mp_obj_new_tuple(3, items);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_seq_status_obj, tulip_cynthia_seq_status);
 
 STATIC mp_obj_t tulip_cynthia_i2c_write(mp_obj_t port_obj, mp_obj_t addr_obj, mp_obj_t buf_obj) {
     int port = mp_obj_get_int(port_obj);
@@ -2507,6 +2583,12 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_bind), MP_ROM_PTR(&tulip_cynthia_pots_bind_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_clear_binds), MP_ROM_PTR(&tulip_cynthia_pots_clear_binds_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_set_bind_suppress), MP_ROM_PTR(&tulip_cynthia_pots_set_bind_suppress_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_seq_set_step), MP_ROM_PTR(&tulip_cynthia_seq_set_step_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_seq_clear_all), MP_ROM_PTR(&tulip_cynthia_seq_clear_all_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_seq_set_params), MP_ROM_PTR(&tulip_cynthia_seq_set_params_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_seq_start), MP_ROM_PTR(&tulip_cynthia_seq_start_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_seq_stop), MP_ROM_PTR(&tulip_cynthia_seq_stop_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_seq_status), MP_ROM_PTR(&tulip_cynthia_seq_status_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_i2c_write), MP_ROM_PTR(&tulip_cynthia_i2c_write_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_display_flush), MP_ROM_PTR(&tulip_cynthia_display_flush_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_record), MP_ROM_PTR(&tulip_cynthia_mic_record_obj) },

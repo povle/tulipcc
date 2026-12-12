@@ -69,13 +69,18 @@ def get(key):
     return DEFAULTS.get(key)
 
 
-def set(key, value):
-    """Set `key` and persist. Returns the stored value."""
+def set(key, value, save=True):
+    """Set `key` and optionally persist immediately (pass save=False to defer)."""
     data = _read()
     data[key] = value
-    _save()
+    if save:
+        _save()
     return value
 
+
+def flush():
+    """Persist cached settings to flash now."""
+    return _save()
 
 def _save():
     """Write the cache to disk.

@@ -2058,16 +2058,19 @@ class Driver:
         if changed:
             self._leds.write()
 
-    def set_led_overlay(self, colors):
+    def set_led_overlay(self, colors, flush=True):
         """Overlay per-LED (r, g, b) tuples (0..255, scaled by led_max) or None.
 
         Pass `None` to clear the overlay completely and return to parameter white.
         Individual entries may also be `None` so only specific LEDs (e.g. a
         running sequencer playhead) override the underlying pot white levels.
+        Pass `flush=False` when calling `set_led_levels()` right after so both
+        updates coalesce into a single NeoPixel RMT write.
         """
         self._led_overlay = colors
-        if self._led_mode != "manual":
+        if flush and self._led_mode != "manual":
             self._update_leds()
+
     def set_led_levels(self, levels):
         """Set the 0..1 level each LED shows, indexed by pot.
 

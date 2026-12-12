@@ -29,10 +29,10 @@
 #                            cutoff/resonance while programming a groove!
 
 import time
+import tulip
 from . import midi
 from . import display
 from .i18n import t
-
 MAX_STEPS = 16
 MAX_POLY_PER_STEP = 6
 
@@ -87,12 +87,16 @@ class StepSequencer:
         self.gate_pct = 75     # 10..95% of step duration
         self.velocity = 100
 
-        # Transport state
+        # Transport state (microsecond precision so BPM/div changes never drift
+        # or lose phase when turning knobs while playing).
         self.playing = False
         self.play_step = -1    # currently sounding step index (0..length-1) or -1
-        self._next_step_ms = 0
-        self._gate_off_ms = 0
+        self._step_start_us = 0
+        self._next_step_us = 0
+        self._cur_period_us = 125000
+        self._gate_off_us = 0
         self._sounding = []    # [(ch, note), ...] currently held by sequencer
+        self._c_gen = 0        # last seen C audio-clock step generation
 
         # UI navigation state
         # focus_row: 0 = transport bar (BPM/LEN/DIV/GATE), 1 = steps 0..7, 2 = steps 8..15
@@ -114,11 +118,15 @@ class StepSequencer:
 
     # --- Timing helpers ------------------------------------------------------
 
+    def step_us(self):
+        """Duration of one step in microseconds (exact, zero ms rounding drift)."""
+        spq = DIVISIONS[self.div_idx][1]
+        us = int(round(60000000.0 / (self.bpm * spq)))
+        return us if us >= 20000 else 20000
+
     def step_ms(self):
         """Duration of one step in milliseconds."""
-        spq = DIVISIONS[self.div_idx][1]
-        ms = int(round(60000.0 / (self.bpm * spq)))
-        return ms if ms >= 20 else 20
+        return (self.step_us() + 500) // 1000
 
     def div_label(self):
         return DIVISIONS[self.div_idx][0]
@@ -129,24 +137,92 @@ class StepSequencer:
                 return True
         return False
 
+    def _now_us(self, now_ms=None):
+        if now_ms is not None:
+            return now_ms * 1000
+        return time.ticks_us()
+
+    def _rescale_clock(self, now_us=None):
+        """Proportionally rescale remaining step & gate time when BPM/div changes
+        live so tempo changes take effect smoothly mid-step with zero glitch."""
+        if not self.playing:
+            return
+        if now_us is None:
+            now_us = time.ticks_us()
+        old_p = self._cur_period_us
+        new_p = self.step_us()
+        if old_p <= 0 or new_p == old_p:
+            return
+        elapsed = time.ticks_diff(now_us, self._step_start_us)
+        if elapsed < 0:
+            elapsed = 0
+        elif elapsed > old_p:
+            elapsed = old_p
+        rem_old = old_p - elapsed
+        rem_new = (rem_old * new_p) // old_p
+        self._step_start_us = time.ticks_add(now_us, -(new_p - rem_new))
+        self._next_step_us = time.ticks_add(now_us, rem_new)
+        self._cur_period_us = new_p
+        if self._sounding and self._gate_off_us:
+            gate_dur = (new_p * self.gate_pct) // 100
+            if gate_dur < 15000:
+                gate_dur = 15000
+            self._gate_off_us = time.ticks_add(self._step_start_us, gate_dur)
+
+    # --- C sample-locked backend sync (172.3 Hz audio clock on firmware) -----
+
+    def _has_c(self):
+        return hasattr(tulip, "cynthia_seq_start")
+
+    def _sync_c_params(self):
+        if self._has_c():
+            tulip.cynthia_seq_set_params(
+                self.bpm, self.length, DIVISIONS[self.div_idx][1],
+                self.gate_pct, self.velocity, midi.channel() & 0x0F)
+
+    def _sync_c_step(self, idx):
+        if self._has_c():
+            tulip.cynthia_seq_set_step(idx, self.steps[idx])
+
+    def _sync_c_all(self):
+        if not self._has_c():
+            return
+        for i in range(MAX_STEPS):
+            tulip.cynthia_seq_set_step(i, self.steps[i])
+        self._sync_c_params()
+
     # --- Transport -----------------------------------------------------------
 
     def start(self, now=None):
         """Start playback from step 0."""
-        if now is None:
-            now = time.ticks_ms()
+        if self._has_c():
+            self._sync_c_all()
+            tulip.cynthia_seq_start()
+            pl, ps, gen = tulip.cynthia_seq_status()
+            self.playing = bool(pl)
+            self.play_step = ps
+            self._c_gen = gen
+            return
+        now_us = self._now_us(now)
         self._release_sounding()
         self.playing = True
         self.play_step = -1
-        self._next_step_ms = now
-        self._gate_off_ms = 0
-        self._advance_step(now)
+        self._cur_period_us = self.step_us()
+        self._step_start_us = now_us
+        self._next_step_us = now_us
+        self._gate_off_us = 0
+        self._advance_step(now_us)
 
     def stop(self):
         """Stop playback and cleanly release any sequencer-held notes."""
+        if self._has_c():
+            tulip.cynthia_seq_stop()
+            self.playing = False
+            self.play_step = -1
+            return
         self.playing = False
         self.play_step = -1
-        self._gate_off_ms = 0
+        self._gate_off_us = 0
         self._release_sounding()
 
     def toggle_play(self, now=None):
@@ -155,7 +231,6 @@ class StepSequencer:
         else:
             self.start(now)
         return self.playing
-
     def _release_sounding(self):
         if not self._sounding:
             return
@@ -163,11 +238,11 @@ class StepSequencer:
             midi.inject(bytes((0x80 | (ch & 0x0F), note & 0x7F, 0)), dedupe=False)
         self._sounding.clear()
 
-    def _trigger_step(self, idx, now):
+    def _trigger_step(self, idx, now_us, period_us):
         self._release_sounding()
         notes = self.steps[idx]
         if not notes:
-            self._gate_off_ms = 0
+            self._gate_off_us = 0
             return
         ch = midi.channel() & 0x0F
         vel = self.velocity & 0x7F
@@ -175,37 +250,50 @@ class StepSequencer:
             n7 = n & 0x7F
             midi.inject(bytes((0x90 | ch, n7, vel)), dedupe=False)
             self._sounding.append((ch, n7))
-        dur = (self.step_ms() * self.gate_pct) // 100
-        if dur < 15:
-            dur = 15
-        self._gate_off_ms = time.ticks_add(now, dur)
+        dur = (period_us * self.gate_pct) // 100
+        if dur < 15000:
+            dur = 15000
+        self._gate_off_us = time.ticks_add(now_us, dur)
 
-    def _advance_step(self, now):
+    def _advance_step(self, now_us):
         self.play_step = (self.play_step + 1) % self.length
-        self._trigger_step(self.play_step, now)
-        # Keep phase locked to the grid unless we fell >2 steps behind (e.g. a
-        # slow flash write), in which case re-anchor to `now` so we don't burst.
-        period = self.step_ms()
-        nxt = time.ticks_add(self._next_step_ms, period)
-        if time.ticks_diff(now, nxt) > period:
-            nxt = time.ticks_add(now, period)
-        self._next_step_ms = nxt
+        period = self.step_us()
+        self._cur_period_us = period
+        grid_t = self._next_step_us
+        if time.ticks_diff(now_us, grid_t) > (period + (period >> 1)):
+            grid_t = now_us
+        self._step_start_us = grid_t
+        self._next_step_us = time.ticks_add(grid_t, period)
+        self._trigger_step(self.play_step, now_us, period)
 
-    def tick(self, now):
-        """Advance playback & gate note-offs. Returns True if playhead stepped."""
+    def tick(self, now=None):
+        """Advance playback & gate note-offs. Returns True if playhead stepped.
+
+        On CYNTHIA firmware, timing runs sample-locked inside AMY's 172.3 Hz
+        C audio-block hook (immune to Core-1 knob/UI/OLED/LED load), so tick()
+        just reads the current play_step & generation from C. On host tests
+        without the C hook, it advances using the microsecond clock.
+        """
+        if self._has_c():
+            pl, ps, gen = tulip.cynthia_seq_status()
+            self.playing = bool(pl)
+            self.play_step = ps
+            if gen != self._c_gen:
+                self._c_gen = gen
+                return True
+            return False
         if not self.playing:
             return False
+        now_us = self._now_us(now)
         stepped = False
-        if self._sounding and self._gate_off_ms \
-                and time.ticks_diff(now, self._gate_off_ms) >= 0:
+        if self._sounding and self._gate_off_us \
+                and time.ticks_diff(now_us, self._gate_off_us) >= 0:
             self._release_sounding()
-            self._gate_off_ms = 0
-        if time.ticks_diff(now, self._next_step_ms) >= 0:
-            self._advance_step(now)
+            self._gate_off_us = 0
+        if time.ticks_diff(now_us, self._next_step_us) >= 0:
+            self._advance_step(now_us)
             stepped = True
         return stepped
-
-    # --- Step editing & keyboard capture -------------------------------------
 
     def on_midi_key(self, msg):
         """Feed a live MIDI tuple from the 28-key tap while sequencer UI is open.
@@ -226,6 +314,7 @@ class StepSequencer:
                 # Start a fresh step capture at the current cursor.
                 self._rec_step = self.cursor
                 self.steps[self._rec_step] = [note]
+                self._sync_c_step(self._rec_step)
             else:
                 # Chord overdub onto the step started by the first held key.
                 target = self._rec_step if 0 <= self._rec_step < MAX_STEPS else self.cursor
@@ -233,6 +322,7 @@ class StepSequencer:
                 if note not in cur and len(cur) < MAX_POLY_PER_STEP:
                     cur.append(note)
                     cur.sort()
+                    self._sync_c_step(target)
             self._rec_held.add(note)
             return True
 
@@ -250,6 +340,7 @@ class StepSequencer:
     def clear_step(self, advance=True):
         """Make current step a rest (empty) and optionally advance cursor."""
         self.steps[self.cursor] = []
+        self._sync_c_step(self.cursor)
         self._rec_held.clear()
         self._rec_step = -1
         if advance:
@@ -260,6 +351,8 @@ class StepSequencer:
         """Wipe all 16 steps cleanly."""
         for i in range(MAX_STEPS):
             self.steps[i] = []
+        if self._has_c():
+            tulip.cynthia_seq_clear_all()
         self._rec_held.clear()
         self._rec_step = -1
         self.cursor = 0
@@ -275,8 +368,14 @@ class StepSequencer:
 
     # --- Parameter & navigation helpers --------------------------------------
 
-    def step_bpm(self, delta):
+    def step_bpm(self, delta, now_us=None):
+        old = self.bpm
         self.bpm = max(40, min(240, self.bpm + delta))
+        if self.bpm != old:
+            if self._has_c():
+                self._sync_c_params()
+            else:
+                self._rescale_clock(now_us)
 
     def step_length(self, delta):
         self.length = max(1, min(MAX_STEPS, self.length + delta))
@@ -285,15 +384,30 @@ class StepSequencer:
             self._sync_focus_to_cursor()
         if self.play_step >= self.length:
             self.play_step = 0
+        self._sync_c_params()
 
-    def step_div(self, delta):
+    def step_div(self, delta, now_us=None):
+        old = self.div_idx
         self.div_idx = (self.div_idx + delta) % len(DIVISIONS)
+        if self.div_idx != old:
+            if self._has_c():
+                self._sync_c_params()
+            else:
+                self._rescale_clock(now_us)
 
     def step_gate(self, delta):
         self.gate_pct = max(15, min(95, self.gate_pct + delta * 5))
+        if self._has_c():
+            self._sync_c_params()
+        elif self.playing and self._sounding and self._gate_off_us:
+            dur = (self._cur_period_us * self.gate_pct) // 100
+            if dur < 15000:
+                dur = 15000
+            self._gate_off_us = time.ticks_add(self._step_start_us, dur)
 
     def step_velocity(self, delta):
         self.velocity = max(16, min(127, self.velocity + delta))
+        self._sync_c_params()
 
     def handle_knob(self, ch, delta, now=None):
         """Direct endless-knob control for Sequencer screen (knobs 0..5).
@@ -312,13 +426,14 @@ class StepSequencer:
             return False
         if now is None:
             now = time.ticks_ms()
+        now_us = time.ticks_us()
         acc = self._knob_acc[ch] + delta
         if ch == 0:
             step_sz = 1.0 / 120.0
             n = int(acc / step_sz)
             if n:
                 acc -= n * step_sz
-                self.step_bpm(n)
+                self.step_bpm(n, now_us)
         elif ch == 1:
             step_sz = 1.0 / 18.0
             n = int(acc / step_sz)
@@ -330,7 +445,7 @@ class StepSequencer:
             n = int(acc / step_sz)
             if n:
                 acc -= n * step_sz
-                self.step_div(1 if n > 0 else -1)
+                self.step_div(1 if n > 0 else -1, now_us)
         elif ch == 3:
             step_sz = 1.0 / 20.0
             n = int(acc / step_sz)

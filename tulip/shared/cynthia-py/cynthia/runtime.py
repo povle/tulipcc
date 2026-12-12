@@ -617,7 +617,9 @@ def _push_led_levels():
         for i in range(n, len(_LED_SCRATCH)):
             _LED_SCRATCH[i] = 0.0
         if hasattr(drv, "set_led_overlay"):
-            drv.set_led_overlay(_menu_led_overlay(time.ticks_ms()))
+            # flush=False coalesces overlay + levels into ONE NeoPixel RMT write
+            # per poll (cutting RMT traffic in half during param sweeps).
+            drv.set_led_overlay(_menu_led_overlay(time.ticks_ms()), flush=False)
         drv.set_led_levels(_LED_SCRATCH)
     except Exception:
         pass
@@ -1546,6 +1548,11 @@ def _poll_body(tick):
     global _last_knob_src
     t_body = time.ticks_us() if _PROFILE else 0
     now = time.ticks_ms()
+    # Tick sequencer FIRST (microsecond clock) before any knob/UI work so
+    # changing a synth parameter or menu row can never delay a due step.
+    if _stepseq.tick() and _seq_active:
+        mark_dirty()
+
     t0 = time.ticks_us() if _PROFILE else 0
     surface.poll(now)
     if _PROFILE:
@@ -1584,15 +1591,16 @@ def _poll_body(tick):
     # and the host received joystick/pot traffic but no notes at all.
     _drain_midi_tap()
 
-    # Advance 16-step sequencer clock & gate note-offs (~57Hz poll).
-    if _stepseq.tick(now) and _seq_active:
+    # Second sequencer tick after knob/MIDI processing: catches any step or
+    # gate-off that became due during an amy.send()/update_pot() call (e.g.
+    # turning Juno/DX7/Sampler params while the sequencer plays).
+    if _stepseq.tick() and _seq_active:
         mark_dirty()
 
     # Show the knob positions on the pot-board LEDs, once per poll: every poll
     # is ~57Hz, which is the strip's practical frame rate, and the driver only
     # rewrites a pixel when its brightness byte actually changes.
     _push_led_levels()
-
     # Joystick → MIDI pitch bend (X axis) + modulation (Y axis), C++ style.
     #
     # Only in PLAY. The same stick navigates the browser, settings, patch list
@@ -1741,9 +1749,11 @@ _last_knob_time = 0
 # So navigation is STEP-based: a deflection produces one step, and further steps
 # come from auto-repeat while held. A latch prevents a held stick from stepping
 # on every poll, and the stick must return near centre to re-arm.
-_JOY_DEAD = 0.22        # deflection from centre needed to engage
+_JOY_DEAD = 0.24        # deflection from centre needed to engage
+_JOY_HOLD = 0.14        # must stay past this to keep repeating (hysteresis)
 _JOY_RELEASE = 0.10     # must come back inside this to re-arm
-_JOY_REPEAT_MS = 280    # auto-repeat while held
+_JOY_INITIAL_MS = 300   # delay before first auto-repeat after a fresh push
+_JOY_REPEAT_MS = 165    # steady, consistent auto-repeat cadence while held
 
 _joy_dir = [0, 0]       # latched direction per axis (-1, 0, +1)
 _joy_next = [0, 0]      # ticks_ms of the next auto-repeat per axis
@@ -1756,28 +1766,39 @@ _joy_armed = [True, True]
 def _joy_axis(i, v, now, repeat_ms=_JOY_REPEAT_MS):
     """Discrete step for axis `i` from a 0..1 value centred at 0.5.
 
-    Returns -1/0/+1; non-zero only on a fresh deflection or an auto-repeat, so
-    callers can treat it as "one move".
+    Returns -1/0/+1; non-zero only on a fresh deflection or a steady grid-locked
+    auto-repeat. Uses hysteresis (_JOY_DEAD engage vs _JOY_HOLD hold vs
+    _JOY_RELEASE release) so ADC jitter near the edge can never bounce the
+    direction latch and cause erratic speedups or stalls while scrolling lists.
     """
     if not _joy_armed[i]:
         if abs(v - 0.5) <= _JOY_RELEASE:
             _joy_armed[i] = True
         return 0
+    cur = _joy_dir[i]
+    off = v - 0.5
+    thresh = _JOY_HOLD if cur != 0 else _JOY_DEAD
     d = 0
-    if v > 0.5 + _JOY_DEAD:
+    if off > thresh:
         d = 1
-    elif v < 0.5 - _JOY_DEAD:
+    elif off < -thresh:
         d = -1
     if d == 0:
-        if abs(v - 0.5) <= _JOY_RELEASE:
+        if abs(off) <= _JOY_RELEASE:
             _joy_dir[i] = 0
         return 0
-    if d != _joy_dir[i]:
+    if d != cur:
         _joy_dir[i] = d
-        _joy_next[i] = now + _JOY_REPEAT_MS
+        _joy_next[i] = time.ticks_add(now, _JOY_INITIAL_MS)
         return d
     if repeat_ms and time.ticks_diff(now, _joy_next[i]) >= 0:
-        _joy_next[i] = now + repeat_ms
+        # Advance relative to the scheduled tick (grid-locked) so poll jitter
+        # cannot make consecutive steps speed up or slow down. If stalled past
+        # 2 periods, re-anchor to `now` so we never burst multiple steps.
+        nxt = time.ticks_add(_joy_next[i], repeat_ms)
+        if time.ticks_diff(now, nxt) >= repeat_ms:
+            nxt = time.ticks_add(now, repeat_ms)
+        _joy_next[i] = nxt
         return d
     return 0
 
@@ -1791,6 +1812,8 @@ def _joy_reset():
     # Immediately re-center pitch bend on menu open/close transitions so a
     # stick deflected during a click/long-press never leaves the synth bent.
     midi.pitch_bend(0.0)
+
+
 def _handle_joystick_menu(jx, jy):
     """Step the grid cursor: up/down = row, left/right = slot (pages included)."""
     now = time.ticks_ms()
@@ -1811,8 +1834,7 @@ def _handle_joystick_menu(jx, jy):
             changed = True
 
     if changed:
-        _draw_ui(force=True)
-
+        mark_dirty()
 
 def _handle_joystick_patch_list(jx, jy):
     """UP/DOWN: scroll the cursor. LEFT/RIGHT: switch [Default] <-> [User].
@@ -1825,7 +1847,11 @@ def _handle_joystick_patch_list(jx, jy):
 
     # Folder switch is edge-only (no repeat): repeating it would flip back and
     # forth while the stick is held, which is never what the user wants.
-    dx = _joy_axis(0, jx, now, repeat_ms=0)
+    # Dominant-axis gate: when scrolling vertically (|dy| > |dx|), ignore
+    # accidental horizontal thumb drift so tab-switches never interrupt scroll.
+    ax = abs(jx - 0.5)
+    ay = abs(jy - 0.5)
+    dx = _joy_axis(0, jx, now, repeat_ms=0) if ax >= ay else 0
     if dx < 0 and _patch_list_user:
         _patch_list_user = False
         _patch_list_cursor = 0
@@ -1837,7 +1863,7 @@ def _handle_joystick_patch_list(jx, jy):
         _rebuild_patch_list()
         changed = True
 
-    dy = _joy_axis(1, jy, now)
+    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
     count = len(_patch_list_items)
     if dy and count > 0:
         # Match every other list screen: stick UP (+1) moves cursor up (-1).
@@ -1850,8 +1876,7 @@ def _handle_joystick_patch_list(jx, jy):
             _patch_list_cursor = new_cur
             changed = True
     if changed:
-        _draw_ui(force=True)
-
+        mark_dirty()
 
 def _octave_feedback(before, after):
     """Repaint header for the new octave (no center toast popup)."""
@@ -1907,7 +1932,7 @@ def _handle_event(ev):
             return
         if _seq_active:
             if kind == "short_press" and idx == 4:
-                _stepseq.toggle_play(time.ticks_ms())
+                _stepseq.toggle_play()
                 _push_led_levels()
                 _draw_ui(force=True)
             elif kind == "long_press" and idx == 4:
@@ -2204,9 +2229,13 @@ def open_settings():
 def close_settings():
     global _settings_active
     _settings_active = False
+    try:
+        from . import settings as _settings
+        _settings.flush()
+    except Exception:
+        pass
     _joy_reset()
     _draw_ui(force=True)
-
 
 def is_settings_active():
     return _settings_active
@@ -2283,8 +2312,7 @@ def _settings_step(key, kind, delta):
         new = min(hi, max(lo, int(cur) + delta))
     else:
         return
-    _settings.set(key, new)
-    # Apply to live routing immediately: these three are read on every key/CC
+    _settings.set(key, new, save=False)
     # send, so the change is audible without a reboot.
     if key == "locale":
         i18n.locale(new)
@@ -2385,7 +2413,9 @@ def _handle_joystick_settings(jx, jy):
     rows = _settings_rows()
     changed = False
 
-    dy = _joy_axis(1, jy, now)
+    ax = abs(jx - 0.5)
+    ay = abs(jy - 0.5)
+    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
     if dy:
         new_row = _settings_row - dy
         if new_row < 0:
@@ -2396,10 +2426,7 @@ def _handle_joystick_settings(jx, jy):
             _settings_row = new_row
             changed = True
 
-    # Horizontal repeats, so holding the stick sweeps a numeric value. A
-    # choice row cycling on repeat is a bit eager but harmless (the user sees
-    # the value change); "action"/"back" rows ignore it in _settings_step.
-    dx = _joy_axis(0, jx, now)
+    dx = _joy_axis(0, jx, now) if ax > ay else 0
     if dx and 0 <= _settings_row < len(rows):
         key, kind, _lk = rows[_settings_row]
         if kind != "back":
@@ -2407,8 +2434,7 @@ def _handle_joystick_settings(jx, jy):
             changed = True
 
     if changed:
-        _draw_ui(force=True)
-
+        mark_dirty()
 
 # --- Pots app --------------------------------------------------------------
 # 16 physical pots, no on-screen map: the only way to learn which knob is
@@ -3147,7 +3173,9 @@ def _handle_joystick_pots(jx, jy):
     now = time.ticks_ms()
     changed = False
 
-    dy = _joy_axis(1, jy, now)
+    ax = abs(jx - 0.5)
+    ay = abs(jy - 0.5)
+    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
     if dy:
         new_sel = _pots_sel - dy
         if new_sel < 0:
@@ -3158,7 +3186,7 @@ def _handle_joystick_pots(jx, jy):
             _pots_sel = new_sel
             changed = True
 
-    dx = _joy_axis(0, jx, now)
+    dx = _joy_axis(0, jx, now) if ax > ay else 0
     if dx:
         tgt = (_knob_map[_pots_sel] + dx) % 16
         _knob_map[_pots_sel] = tgt
@@ -3166,8 +3194,6 @@ def _handle_joystick_pots(jx, jy):
 
     if changed:
         mark_dirty()
-        _draw_ui(force=True)
-
 
 def is_pots_active():
     return _pots_active
@@ -3961,14 +3987,14 @@ def _local_step_row(row_idx, delta):
             if _rel_pots:
                 _seed_pot_positions()
             _push_led_levels()
-            _draw_ui(force=True)
+            mark_dirty()
             return True
     elif key == "patch":
         if delta > 0:
             next_patch()
         else:
             prev_patch()
-        _draw_ui(force=True)
+        mark_dirty()
         return True
     return False
 
@@ -4013,7 +4039,9 @@ def _handle_joystick_local(jx, jy):
     rows = _local_rows()
     changed = False
 
-    dy = _joy_axis(1, jy, now)
+    ax = abs(jx - 0.5)
+    ay = abs(jy - 0.5)
+    dy = _joy_axis(1, jy, now) if ay >= ax * 0.7 else 0
     if dy:
         new_row = _local_row - dy
         if new_row < 0:
@@ -4024,14 +4052,13 @@ def _handle_joystick_local(jx, jy):
             _local_row = new_row
             changed = True
 
-    dx = _joy_axis(0, jx, now)
+    dx = _joy_axis(0, jx, now) if ax > ay else 0
     if dx and 0 <= _local_row < len(rows):
         if _local_step_current(dx):
             return
 
     if changed:
-        _draw_ui(force=True)
-
+        mark_dirty()
 
 # --- 16-step sequencer screen ------------------------------------------------
 def open_sequencer():
@@ -4067,8 +4094,7 @@ def _handle_joystick_seq(jx, jy):
     dy = _joy_axis(1, jy, now)
     if _stepseq.move_joy(dx, dy):
         _push_led_levels()
-        _draw_ui(force=True)
-
+        mark_dirty()
 # --- Gestures --------------------------------------------------------------
 # Everything that is "hold X for a while": chords and axis conditions. Single
 # button holds are already turned into long_press events by the C input task
