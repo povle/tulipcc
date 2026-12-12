@@ -791,6 +791,11 @@ extern void cynthia_pots_clear_binds(void);
 extern int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len);
 extern int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force);
 extern uint32_t cynthia_mic_record(uint32_t seconds);
+extern bool cynthia_mic_start(uint32_t max_seconds);
+extern uint32_t cynthia_mic_stop(void);
+extern bool cynthia_mic_is_recording(void);
+extern uint32_t cynthia_mic_peaks(uint32_t start, uint32_t end, uint8_t *out, uint32_t cols, bool live_scale);
+extern uint32_t cynthia_mic_load_amy(uint16_t preset, uint32_t start, uint32_t end, float midinote, bool loop);
 extern uint32_t cynthia_mic_len(void);
 extern const int16_t *cynthia_mic_ptr(void);
 extern uint32_t cynthia_mic_rate(void);
@@ -868,6 +873,11 @@ static inline void cynthia_pots_clear_binds(void) {}
 static inline int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len) { (void)port; (void)addr; (void)buf; (void)len; return -1; }
 static inline int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force) { (void)port; (void)addr; (void)buf; (void)len; (void)force; return -1; }
 static inline uint32_t cynthia_mic_record(uint32_t seconds) { (void)seconds; return 0; }
+static inline bool cynthia_mic_start(uint32_t max_seconds) { (void)max_seconds; return false; }
+static inline uint32_t cynthia_mic_stop(void) { return 0; }
+static inline bool cynthia_mic_is_recording(void) { return false; }
+static inline uint32_t cynthia_mic_peaks(uint32_t start, uint32_t end, uint8_t *out, uint32_t cols, bool live_scale) { (void)start; (void)end; (void)out; (void)cols; (void)live_scale; return 0; }
+static inline uint32_t cynthia_mic_load_amy(uint16_t preset, uint32_t start, uint32_t end, float midinote, bool loop) { (void)preset; (void)start; (void)end; (void)midinote; (void)loop; return 0; }
 static inline uint32_t cynthia_mic_len(void) { return 0; }
 static inline const int16_t *cynthia_mic_ptr(void) { return NULL; }
 static inline uint32_t cynthia_mic_rate(void) { return 0; }
@@ -1210,6 +1220,46 @@ STATIC mp_obj_t tulip_cynthia_mic_free(void) {
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_mic_free_obj, tulip_cynthia_mic_free);
+
+STATIC mp_obj_t tulip_cynthia_mic_start(size_t n_args, const mp_obj_t *args) {
+    uint32_t max_sec = (n_args >= 1) ? (uint32_t)mp_obj_get_int(args[0]) : 5;
+    return mp_obj_new_bool(cynthia_mic_start(max_sec));
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_mic_start_obj, 0, 1, tulip_cynthia_mic_start);
+
+STATIC mp_obj_t tulip_cynthia_mic_stop(void) {
+    return mp_obj_new_int((mp_int_t)cynthia_mic_stop());
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_mic_stop_obj, tulip_cynthia_mic_stop);
+
+STATIC mp_obj_t tulip_cynthia_mic_recording(void) {
+    return mp_obj_new_bool(cynthia_mic_is_recording());
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_mic_recording_obj, tulip_cynthia_mic_recording);
+
+// peaks(out_bytearray, start=0, end=0, live_scale=False) -> filled_cols
+STATIC mp_obj_t tulip_cynthia_mic_peaks(size_t n_args, const mp_obj_t *args) {
+    mp_buffer_info_t bi;
+    mp_get_buffer_raise(args[0], &bi, MP_BUFFER_WRITE);
+    uint32_t start = (n_args >= 2) ? (uint32_t)mp_obj_get_int(args[1]) : 0;
+    uint32_t end = (n_args >= 3) ? (uint32_t)mp_obj_get_int(args[2]) : 0;
+    bool live = (n_args >= 4) ? mp_obj_is_true(args[3]) : false;
+    uint32_t n = cynthia_mic_peaks(start, end, (uint8_t *)bi.buf, (uint32_t)bi.len, live);
+    return mp_obj_new_int((mp_int_t)n);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_mic_peaks_obj, 1, 4, tulip_cynthia_mic_peaks);
+
+// load_amy(preset, start=0, end=0, midinote=60.0, loop=False) -> frames_loaded
+STATIC mp_obj_t tulip_cynthia_mic_load_amy(size_t n_args, const mp_obj_t *args) {
+    uint16_t preset = (uint16_t)mp_obj_get_int(args[0]);
+    uint32_t start = (n_args >= 2) ? (uint32_t)mp_obj_get_int(args[1]) : 0;
+    uint32_t end = (n_args >= 3) ? (uint32_t)mp_obj_get_int(args[2]) : 0;
+    float midinote = (n_args >= 4) ? mp_obj_get_float(args[3]) : 60.0f;
+    bool loop = (n_args >= 5) ? mp_obj_is_true(args[4]) : false;
+    uint32_t n = cynthia_mic_load_amy(preset, start, end, midinote, loop);
+    return mp_obj_new_int((mp_int_t)n);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(tulip_cynthia_mic_load_amy_obj, 1, 5, tulip_cynthia_mic_load_amy);
 
 // The legacy C pot scan bit-bangs an address on four GPIOs that, on the current
 // pot board, are the counter CLK and the MCP3002 SPI bus. A slot driver that
@@ -2455,6 +2505,11 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_bytes), MP_ROM_PTR(&tulip_cynthia_mic_bytes_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_info), MP_ROM_PTR(&tulip_cynthia_mic_info_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_free), MP_ROM_PTR(&tulip_cynthia_mic_free_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_mic_start), MP_ROM_PTR(&tulip_cynthia_mic_start_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_mic_stop), MP_ROM_PTR(&tulip_cynthia_mic_stop_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_mic_recording), MP_ROM_PTR(&tulip_cynthia_mic_recording_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_mic_peaks), MP_ROM_PTR(&tulip_cynthia_mic_peaks_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_mic_load_amy), MP_ROM_PTR(&tulip_cynthia_mic_load_amy_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_joystick), MP_ROM_PTR(&tulip_cynthia_joystick_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_buttons), MP_ROM_PTR(&tulip_cynthia_buttons_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_button_event), MP_ROM_PTR(&tulip_cynthia_button_event_obj) },

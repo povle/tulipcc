@@ -1369,11 +1369,17 @@ def _poll_body(tick):
     if _gestures.active() is not None:
         mark_dirty()
 
+    # Instrument per-tick hook (e.g. Sampler hold-to-record + live waveform).
+    if _engine is not None and hasattr(_engine, "poll"):
+        try:
+            if _engine.poll(now, surface.buttons(), _ui_free()):
+                mark_dirty()
+        except Exception:
+            pass
+
     # Route control-button events.
     for ev in surface.events():
         _handle_event(ev)
-
-    # Proclaim the boot stable once the poll has run for a while without the
     # board dying. This is what resets the boot guard's post-boot (watchdog)
     # counter: a sketch that completes boot and *then* hangs every time will
     # never get here, so the counter accumulates and safe mode eventually trips
@@ -1766,11 +1772,10 @@ def _handle_event(ev):
         # C++ System.cpp: long-press btn2 (prev) → SAVE menu; long-press btn3
         # (next) → patch LIST. Short press keeps normal patch navigation.
         if kind == "long_press":
+            if _engine is not None and hasattr(_engine, "handles_button") \
+                    and _engine.handles_button(idx, kind):
+                return
             if idx == BTN_PATCH_PREV:
-                # The engine must be able to describe its state for a save to
-                # mean anything. Gate on that, but SAY SO when it cannot: a
-                # silent no-op is indistinguishable from a dead button (which
-                # is exactly how the DX7's missing save_patch_state presented).
                 if _engine is None:
                     print("cynthia: no instrument loaded — nothing to save")
                 elif not hasattr(_engine, "save_patch_state"):
@@ -1780,7 +1785,6 @@ def _handle_event(ev):
             elif idx == BTN_PATCH_NEXT:
                 _toggle_patch_list()
             return
-
         if kind != "short_press":
             return
         if idx == 4:
