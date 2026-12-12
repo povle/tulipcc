@@ -50,21 +50,23 @@ DIVISIONS = (
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
-# LED RGB colors (0..255, scaled by driver's led_max ceiling)
-_COL_PLAY_ON    = (0, 255, 48)     # playhead on a programmed step: vivid green
-_COL_PLAY_EMPTY = (0, 170, 32)     # playhead on an empty step: softer green
-_COL_PLAY_CUR   = (140, 255, 180)  # playhead == cursor: bright mint
-_COL_CUR_ON     = (255, 170, 0)    # cursor on a programmed step: gold
-_COL_CUR_EMPTY  = (220, 80, 0)     # cursor on an empty step: warm orange
-_COL_STEP_ON    = (0, 105, 255)    # programmed step: deep cyan-blue
-_COL_STEP_EMPTY = (14, 14, 14)     # empty step within length: subtle guide dot
+# LED RGB colors (0..255, scaled by driver's led_max ceiling).
+# High-contrast palette avoiding purple/magenta for colorblind clarity:
+#   Blue   = programmed step
+#   Yellow = menu-owned parameter/nav knob (K1..K6)
+#   Green  = live playhead
+#   White  = cursor / active turn flash
+_COL_PLAY_ON    = (0, 255, 64)     # playhead on a programmed step: bright green
+_COL_PLAY_EMPTY = (0, 175, 45)     # playhead on an empty step: softer green
+_COL_PLAY_CUR   = (180, 255, 255)  # playhead == cursor: bright ice-cyan
+_COL_CUR_ON     = (255, 255, 255)  # cursor on a programmed step: crisp white
+_COL_CUR_EMPTY  = (180, 180, 180)  # cursor on an empty step: dim white
+_COL_STEP_ON    = (0, 110, 255)    # programmed step: vivid blue
+_COL_STEP_EMPTY = (12, 12, 12)     # empty step within length: subtle guide dot
 _COL_OFF        = (0, 0, 0)        # step beyond loop length: off
-# Menu-owned knob color: bright magenta/purple so active menu knobs stand out
-# clearly from normal white synth knobs and green/blue sequencer step LEDs.
-_COL_KNOB_PARAM = (220, 0, 255)    # K1..K4 (BPM/Len/Div/Gate), K6 (Vel)
-_COL_KNOB_NAV   = (180, 60, 255)   # K5 (Step cursor scrub)
-_COL_KNOB_ACT   = (255, 90, 255)   # recently turned menu knob flash
-
+_COL_KNOB_PARAM = (255, 220, 0)    # K1..K4 (BPM/Len/Div/Gate), K6 (Vel): yellow
+_COL_KNOB_NAV   = (255, 130, 0)    # K5 (Step cursor scrub): warm amber
+_COL_KNOB_ACT   = (255, 255, 90)   # recently turned menu knob: bright lemon-yellow
 
 def note_name(n):
     """MIDI note number (0..127) -> compact string like 'C4', 'F#3'."""

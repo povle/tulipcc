@@ -342,10 +342,10 @@ _seq_active = False
 # Whenever a menu screen is open, specific endless knobs act directly on that
 # menu's parameters/navigation instead of tweaking synth parameters underneath,
 # and their LEDs light in distinctive magenta/violet so you can tell at a glance
-# which knobs are controlling the menu vs. the live synth (white).
-_MENU_LED_PARAM = (220, 0, 255)    # magenta: edits visible menu parameter row
-_MENU_LED_NAV   = (120, 60, 255)   # violet : scrolls list / switches tab
-_MENU_LED_ACT   = (255, 110, 255)  # bright pink-magenta flash when turning
+# which knobs are controlling the menu (yellow/amber) vs. live synth (white).
+_MENU_LED_PARAM = (255, 220, 0)    # bright yellow: edits visible menu param row
+_MENU_LED_NAV   = (255, 130, 0)    # warm amber   : scrolls list / switches tab
+_MENU_LED_ACT   = (255, 255, 90)   # vivid lemon-yellow flash while turning
 _MENU_LED_BUF   = [None] * 16
 _menu_knob_acc  = [0.0] * 16
 _menu_knob_last = -1
@@ -1602,12 +1602,17 @@ def _poll_body(tick):
     ui_open = (_menu_active or _settings_active or _save_menu_active
                or _patch_list_active or _pots_active or _local_active
                or _pots_debug or _seq_active)
+    if ui_open:
+        # Keep pitch bend centered while any menu is open: clicking or pushing
+        # the stick to enter a menu could otherwise leave the synth detuned.
+        # midi.pitch_bend() dedupes identical values, so this sends once.
+        midi.pitch_bend(0.0)
+    elif joy is not None:
+        jx, jy, j_btn = joy
+        midi.pitch_bend((jx - 0.5) * 2.0)
+        midi.cc(1, jy * 127)
     if joy is not None:
         jx, jy, j_btn = joy
-        if not ui_open:
-            midi.pitch_bend((jx - 0.5) * 2.0)
-            midi.cc(1, jy * 127)
-
     # Joystick menu navigation (C++ System.cpp handleInstrumentMenu).
     if _menu_active:
         if joy is not None:
@@ -1783,7 +1788,9 @@ def _joy_reset():
     _joy_armed[0] = _joy_armed[1] = False
     _menu_knob_reset()
     _sync_bind_suppress()
-
+    # Immediately re-center pitch bend on menu open/close transitions so a
+    # stick deflected during a click/long-press never leaves the synth bent.
+    midi.pitch_bend(0.0)
 def _handle_joystick_menu(jx, jy):
     """Step the grid cursor: up/down = row, left/right = slot (pages included)."""
     now = time.ticks_ms()
