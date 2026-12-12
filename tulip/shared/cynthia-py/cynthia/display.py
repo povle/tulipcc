@@ -244,10 +244,10 @@ class SH1106:
         divider line at y=10.
         If joystick_xy is given, display "J: X.XX Y.XX" instead of battery.
         """
-        # Left: Octave. "+0" is noise; plain "0" at centre, signed otherwise.
-        oct_str = "OCT:%+d" % octave if octave else "OCT:0"
+        # Left: Octave (localized OCT / ОКТ). Plain "0" at centre, signed otherwise.
+        oct_lbl = i18n.t("oct")
+        oct_str = "%s:%+d" % (oct_lbl, octave) if octave else "%s:0" % oct_lbl
         self.draw_str(FONT_5X7, 2, 7, oct_str, 1)
-
         # Center: Instrument Name. resoledbold_tr is ASCII-only (its glyph table
         # cannot be swapped for a Cyrillic one - no such face exists upstream),
         # so a Cyrillic name would render as nothing at all. Fall back to the
@@ -289,19 +289,20 @@ class SH1106:
         """Full-width Settings bar under the instrument grid."""
         y = 53
         h = 11
+        x, w = 1, 126  # aligns with 3x42px centered instrument grid
         if selected:
-            self.fill_rect(0, y, WIDTH, h, 1)
+            self.fill_rect(x, y, w, h, 1)
             col = 0
         else:
-            self.rect(0, y, WIDTH, h, 1)
+            self.rect(x, y, w, h, 1)
             col = 1
         font = FONT_5X7
-        txt = self.fit_text(font, label, WIDTH - 6)
-        w = self.str_width(font, txt)
-        self.draw_str(font, max(0, (WIDTH - w) // 2), y + h - 2, txt, col)
+        txt = self.fit_text(font, label, w - 6)
+        tw = self.str_width(font, txt)
+        self.draw_str(font, x + (w - tw) // 2, y + h - 2, txt, col)
+
     def fit_text(self, font, text, max_w, ellipsis="~"):
         """Trim `text` to fit `max_w` px, marking the cut with one character.
-
         A single '~' rather than '..': the grid font (tenthinnerguys) is wide
         enough that two extra glyphs cost ~12px, which is a whole character out
         of the ~6 that fit a 42px cell. One marker buys back a letter and reads

@@ -263,8 +263,8 @@ LED_TIMING = (300, 900, 600, 600)
 # did not, because there the real movement swamps it. Measured: 2 deg gave 58%
 # emitted-per-travel on a slow turn against 93% on a fast one. 4 deg is above
 # the noise and still half the lag of the still bar.
-DELTA_DEADBAND_DEG = 2.5
-DELTA_DEADBAND_MOVING_DEG = 0.6
+DELTA_DEADBAND_DEG = 4.5
+DELTA_DEADBAND_MOVING_DEG = 0.9
 MOVING_HOLD_SCANS = 4
 
 # Rotation per scan that no hand can produce: 90 deg in a 20ms scan is 12.5

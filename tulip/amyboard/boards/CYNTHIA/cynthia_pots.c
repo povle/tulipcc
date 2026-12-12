@@ -74,9 +74,13 @@ extern uint16_t *voice_to_base_osc;
 #define POTS_CENTER_HI 623
 #define POTS_AGREE_DEG 12.0f
 
-#define POTS_STILL_DB_DEFAULT 2.5f
-#define POTS_MOVE_DB_DEFAULT 0.6f
-#define POTS_IDLE_MS 200
+#define POTS_STILL_DB_DEFAULT 4.5f
+#define POTS_MOVE_DB_DEFAULT 0.9f
+#define POTS_REVERSE_DB_MULT 2.5f
+#define POTS_EMA_ALPHA_STILL 0.18f
+#define POTS_EMA_ALPHA_MOVE 0.45f
+#define POTS_WAKE_STREAK 3
+#define POTS_IDLE_MS 220
 #define POTS_GLITCH_FLOOR_DEG 45.0f
 #define POTS_GLITCH_DPS 6000.0f
 #define POTS_GLITCH_RESYNC_STREAK 3
@@ -127,9 +131,10 @@ typedef struct {
     uint32_t resyncs;
     uint32_t last_emit_ms;
     bool     moving;
+    int8_t   last_dir;       // +1/-1 direction of last emitted delta
+    uint8_t  wake_streak;    // consecutive sweeps past still deadband before waking
     uint8_t  glitch_streak;
 } pot_state_t;
-
 typedef struct {
     pot_state_t pots[POTS_NUM];
     float    deadband_still;
@@ -369,6 +374,12 @@ static void pots_update_one_locked(int i, uint16_t raw0, uint16_t raw1,
         : pots_median3_angle(p->hist[0], p->hist[1], p->hist[2]);
 
     if (!p->has_angle) {
+        // Wait for the first 3 sweeps so the initial anchor is seeded from the
+        // median-of-3 instead of a single noisy cold-start sample (which could
+        // sit at an extreme edge of the jitter band and halve the still margin).
+        if (p->hist_len < 3) {
+            return;
+        }
         p->has_angle = true;
         p->angle = filt;
         p->anchor = filt;
@@ -397,31 +408,58 @@ static void pots_update_one_locked(int i, uint16_t raw0, uint16_t raw1,
             p->resyncs++;
             p->glitch_streak = 0;
             p->moving = false;
+            p->last_dir = 0;
+            p->wake_streak = 0;
         }
         return;
     }
 
     p->glitch_streak = 0;
-    p->angle = filt;
+    // Light circular EMA on top of median-of-3: suppresses ±1-3.5° ADC jitter on
+    // resting knobs while keeping moving response snappy (~10ms at 200Hz).
+    float alpha = p->moving ? POTS_EMA_ALPHA_MOVE : POTS_EMA_ALPHA_STILL;
+    float smooth_step = step * alpha;
+    p->angle = pots_wrap360(p->angle + smooth_step);
     p->used0 = raw0;
     p->used1 = raw1;
 
     float d = pots_ang_diff(p->angle, p->anchor);
-    p->travel_deg += step;
+    p->travel_deg += smooth_step;
 
     float db = p->moving ? s_tr.deadband_move : s_tr.deadband_still;
+    // Direction-reversal hysteresis while moving: require clearing the full
+    // still deadband to reverse so noise can never ping-pong back and forth
+    // and keep a resting pot permanently awake!
+    bool reversing = (p->moving && p->last_dir != 0 &&
+        ((p->last_dir > 0 && d < 0.0f) || (p->last_dir < 0 && d > 0.0f)));
+    if (reversing && s_tr.deadband_still > db) {
+        db = s_tr.deadband_still;
+    }
     if (fabsf(d) >= db) {
+        if (!p->moving) {
+            // Require POTS_WAKE_STREAK consecutive sweeps (~15ms) past the
+            // still deadband before waking: random noise excursions drop back
+            // inside, while any real finger turn stays past effortlessly.
+            if (++p->wake_streak < POTS_WAKE_STREAK) {
+                p->resid_deg = d;
+                return;
+            }
+        }
+        p->wake_streak = 0;
         p->delta_deg += d;
         p->emit_deg += fabsf(d);
         p->anchor = p->angle;
         p->resid_deg = 0.0f;
         p->moving = true;
+        p->last_dir = (d > 0.0f) ? 1 : -1;
         p->last_emit_ms = now_ms;
         pots_apply_bind_delta_locked(i, d);
     } else {
+        p->wake_streak = 0;
         p->resid_deg = d;
         if (p->moving && (uint32_t)(now_ms - p->last_emit_ms) >= POTS_IDLE_MS) {
             p->moving = false;
+            p->last_dir = 0;
         }
     }
 }

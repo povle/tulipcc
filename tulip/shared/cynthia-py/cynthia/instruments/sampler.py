@@ -401,17 +401,26 @@ class SamplerInstrument:
             self._trim_pending = True
             self._trim_time = time.ticks_ms()
         elif channel == 3:
-            new_loop = value > 0.5
-            if new_loop != self._loop:
-                self._loop = new_loop
+            # Hysteresis around 0.5 so resting near midpoint never flickers Loop
+            if value > 0.56 and not self._loop:
+                self._loop = True
+                if self._length:
+                    self._load()
+            elif value < 0.44 and self._loop:
+                self._loop = False
                 if self._length:
                     self._load()
         elif channel == 6:
-            new_root = 36 + int(round(value * 48.0))  # C2..C6
-            if new_root != self._root:
-                self._root = new_root
-                if self._length:
-                    self._load()
+            # Hysteresis (±0.7 semitone) + debounced reload so Root Note never
+            # flickers between adjacent semitones or spams pcm_load().
+            raw_note = 36.0 + value * 48.0
+            if abs(raw_note - self._root) >= 0.72:
+                new_root = max(36, min(84, int(round(raw_note))))
+                if new_root != self._root:
+                    self._root = new_root
+                    if self._length:
+                        self._trim_pending = True
+                        self._trim_time = time.ticks_ms()
         elif channel == 7:
             self._cutoff = value
             self._send_live_filter()
