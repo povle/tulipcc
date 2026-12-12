@@ -286,12 +286,7 @@ class SH1106:
         self.hline(0, 10, WIDTH, 1)
 
     def draw_app_bar(self, label, selected=False):
-        """Full-width Settings bar under the instrument grid.
-
-        Settings is a peer of the instruments, so it has to LOOK selectable: a
-        bordered box spanning the panel, using the same face as the instrument
-        cells, inverted when the cursor is on it.
-        """
+        """Full-width Settings bar under the instrument grid."""
         y = 53
         h = 11
         if selected:
@@ -300,15 +295,10 @@ class SH1106:
         else:
             self.rect(0, y, WIDTH, h, 1)
             col = 1
-        font = self._grid_font(label, WIDTH - 6)
+        font = FONT_5X7
         txt = self.fit_text(font, label, WIDTH - 6)
         w = self.str_width(font, txt)
-        # Measured glyph extents: tenthinnerguys spans baseline-9..baseline-1,
-        # 4x6 spans baseline-5..baseline-1. Baseline y+h-1 therefore puts the
-        # tenthinnerguys label at 54..62 inside an 11px band bordered at 53 and
-        # 63 — one clear pixel above and below.
-        self.draw_str(font, max(0, (WIDTH - w) // 2), y + h - 1, txt, col)
-
+        self.draw_str(font, max(0, (WIDTH - w) // 2), y + h - 2, txt, col)
     def fit_text(self, font, text, max_w, ellipsis="~"):
         """Trim `text` to fit `max_w` px, marking the cut with one character.
 
@@ -351,18 +341,25 @@ class SH1106:
         cell_w = 42
         cell_h = 20
         menu_y = 12
+        x_off = 1  # center 3*42=126px cleanly across 128px width
 
         for row in range(rows):
             for col in range(cols):
                 idx = row * cols + col
-                x = col * cell_w
+                x = x_off + col * cell_w
                 y = menu_y + row * cell_h
                 is_cursor = (row == cursor_row and col == cursor_col)
 
-                name = instruments[idx] if idx < len(instruments) else ""
-                if isinstance(name, tuple):
-                    label, slug = name
-                    # Friendly label when it fits, else the compact slug.
+                raw = instruments[idx] if idx < len(instruments) else ""
+                if not raw:
+                    # Empty grid slot: subtle corner ticks instead of heavy empty box
+                    self.pixel(x + 2, y + 2, 1)
+                    self.pixel(x + cell_w - 3, y + 2, 1)
+                    self.pixel(x + 2, y + cell_h - 3, 1)
+                    self.pixel(x + cell_w - 3, y + cell_h - 3, 1)
+                    continue
+                if isinstance(raw, tuple):
+                    label, slug = raw
                     font = self._grid_font(label, cell_w - 4)
                     if self.str_width(font, label) <= cell_w - 4:
                         name = label
@@ -370,14 +367,12 @@ class SH1106:
                         font = self._grid_font(slug, cell_w - 4)
                         name = slug
                 else:
+                    name = raw
                     font = self._grid_font(name, cell_w - 4)
 
                 name = self.fit_text(font, name, cell_w - 4)
                 text_w = self.str_width(font, name)
                 text_x = x + (cell_w - text_w) // 2
-                # Baselines chosen from measured glyph extents so each face is
-                # centred in a 20px cell: tenthinnerguys occupies
-                # baseline-9..baseline-1, 4x6 baseline-5..baseline-1.
                 text_y = y + (14 if font == FONT_TENTHINNERGUYS else 12)
 
                 if is_cursor:

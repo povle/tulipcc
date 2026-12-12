@@ -23,7 +23,7 @@ import time
 import amy
 import tulip
 
-SYNTH = 3
+SYNTH = 1              # MIDI ch 1 so the 28-key keyboard plays the sample directly
 PRESET = 1024          # first user PCM preset (AMY loads here)
 NUM_VOICES = 8
 ROOT = 60              # C4: the recorded pitch, as the Arduino assumes
@@ -32,7 +32,6 @@ DEFAULT_SECONDS = 2
 GAIN_MAX = 7.0
 TRIM_DEBOUNCE_MS = 150
 RECORD_BUTTON = 2
-
 
 class SamplerInstrument:
     """Records the mic into AMY's memory PCM and plays it across the keys.
@@ -53,8 +52,11 @@ class SamplerInstrument:
         self._trim_pending = False
         self._trim_time = 0
         self._recording = False
-        self._status = "press 2 to record"
-
+        self._rec_sec = DEFAULT_SECONDS
+        self._loop = False
+        self._glide = 0.0
+        self._peaks = None          # 120-column normalized peak envelope for waveform
+        self._status = "BTN2: Record"
     # --- PatchProvider (§12.1) ---
 
     def count(self):
@@ -86,14 +88,16 @@ class SamplerInstrument:
             pass
 
     def _setup_synth(self):
-        """Point synth 3 at the sample. The Arduino's setupSynthVoices()."""
+        """Point synth 1 at the sample so the keyboard plays it pitched."""
         try:
             amy.send(osc=0, wave=amy.PCM, preset=PRESET)
             amy.send(synth=SYNTH, patch=PRESET, num_voices=NUM_VOICES,
                      volume=self._gain)
+            if self._glide >= 0.02:
+                ms = int(round(20.0 * (2.0 ** (self._glide * 6.5))))
+                amy.send(synth=SYNTH, osc=0, portamento=ms)
         except Exception as e:
             print("sampler: synth setup failed:", e)
-
     # --- recording ---
 
     def record(self, seconds=DEFAULT_SECONDS):
@@ -126,9 +130,40 @@ class SamplerInstrument:
         self._length = n
         self._trim_start = 0.0
         self._trim_end = 1.0
+        self._peaks = self._compute_peaks(buf, n, 120)
         self._load()
-        self._status = "%.2fs" % (n / float(self._rate))
+        self._status = "%.2fs READY" % (n / float(self._rate))
         return n
+
+    @staticmethod
+    def _compute_peaks(buf, n_samples, cols=120):
+        """Downsample 16-bit mono LE PCM into `cols` peak bars (0..1)."""
+        if not buf or n_samples <= 0:
+            return None
+        out = []
+        step = max(1, n_samples // cols)
+        # Sample at most 16 points per column to keep it instant in MicroPython
+        sub = max(1, step // 16)
+        max_p = 1
+        raw_p = []
+        for c in range(cols):
+            s0 = c * step
+            s1 = min(n_samples, s0 + step)
+            pk = 0
+            for idx in range(s0, s1, sub):
+                o = idx * 2
+                v = buf[o] | (buf[o + 1] << 8)
+                if v >= 0x8000:
+                    v = 0x10000 - v
+                if v > pk:
+                    pk = v
+            raw_p.append(pk)
+            if pk > max_p:
+                max_p = pk
+        inv = 1.0 / float(max_p)
+        for pk in raw_p:
+            out.append(pk * inv)
+        return out
 
     def _load(self):
         """(Re)load the trimmed region into AMY's memory PCM."""
@@ -138,17 +173,19 @@ class SamplerInstrument:
         le = int(self._trim_end * self._length)
         if le <= ls:
             le = min(self._length, ls + 1)
+        n_trim = le - ls
         try:
             # 16-bit mono little-endian, so two bytes per sample.
             amy.load_sample_bytes(self._buf[ls * 2:le * 2], preset=PRESET,
-                                  midinote=ROOT, loopstart=0, loopend=0,
+                                  midinote=ROOT,
+                                  loopstart=0,
+                                  loopend=n_trim if self._loop else 0,
                                   sr=self._rate)
         except Exception as e:
             self._status = "load failed"
             print("sampler: load_sample_bytes failed:", e)
             return
         self._setup_synth()
-
     def _maybe_reload(self):
         """Reload a trimmed region once the knob has been still for a moment.
 
@@ -173,17 +210,35 @@ class SamplerInstrument:
             except Exception:
                 pass
         elif channel == 1:
-            self._trim_start = value * 0.9
+            self._trim_start = min(self._trim_end - 0.02, value * 0.9)
+            if self._trim_start < 0.0:
+                self._trim_start = 0.0
             self._trim_pending = True
             self._trim_time = time.ticks_ms()
         elif channel == 2:
-            self._trim_end = 0.1 + value * 0.9
+            self._trim_end = max(self._trim_start + 0.02, 0.1 + value * 0.9)
+            if self._trim_end > 1.0:
+                self._trim_end = 1.0
             self._trim_pending = True
             self._trim_time = time.ticks_ms()
+        elif channel == 15:
+            self._glide = value
+            ms = 0 if value < 0.02 else int(round(20.0 * (2.0 ** (value * 6.5))))
+            try:
+                amy.send(synth=SYNTH, osc=0, portamento=ms)
+            except Exception:
+                pass
 
     def pot_name(self, channel):
-        return ("Gain", "Trim in", "Trim out")[channel] \
-            if 0 <= channel < 3 else "Ch %d" % channel
+        if channel == 0:
+            return "Gain"
+        if channel == 1:
+            return "Trim In"
+        if channel == 2:
+            return "Trim Out"
+        if channel == 15:
+            return "Glide"
+        return "Ch %d" % channel
 
     def get_pot(self, channel):
         """Parameter read-back, so the header shows the real value."""
@@ -193,38 +248,95 @@ class SamplerInstrument:
             return self._trim_start / 0.9
         if channel == 2:
             return (self._trim_end - 0.1) / 0.9
+        if channel == 15:
+            return self._glide
         return None
+
+    def local_settings_rows(self):
+        return [
+            ("sm_rec",  "Record",   "Go"),
+            ("sm_len",  "Rec Len",  "%ds" % self._rec_sec),
+            ("sm_loop", "Loop",     "On" if self._loop else "Off"),
+        ]
+
+    def local_settings_step(self, key, delta):
+        if key == "sm_rec":
+            self.record(self._rec_sec)
+            return True
+        if key == "sm_len" and delta:
+            self._rec_sec = max(1, min(5, self._rec_sec + delta))
+            return True
+        if key == "sm_loop":
+            self._loop = not self._loop
+            if self._length:
+                self._load()
+            return True
+        return False
 
     # --- buttons ---
 
     def on_button(self, button_id):
         if button_id == RECORD_BUTTON:
-            self.record()
+            self.record(self._rec_sec)
+            return True
+        return False
 
     # --- display ---
 
     def draw_ui(self, disp, y_offset):
-        """Status + a bar showing how much sample there is (and the trim)."""
-        from ..display import FONT_5X7, FONT_TENFATGUYS, FONT_4X6
+        """Waveform preview + trim window + gain/duration footer."""
+        from ..display import FONT_5X7, FONT_4X6
         try:
             self._maybe_reload()
         except Exception:
             pass
-        title = "SAMPLER"
-        disp.draw_str(FONT_TENFATGUYS, 0, y_offset + 12, title, 1)
-        line = self._status
-        disp.draw_str(FONT_5X7, 0, y_offset + 26, line[:25], 1)
-        # trim bar: the kept region, with the discarded head/tail left empty
-        y = y_offset + 34
-        w = 128
-        disp.rect(0, y, w, 7, 1)
+        # Top status strip inside content area (y = 12..21)
+        if self._recording:
+            disp.fill_rect(2, y_offset + 1, 124, 9, 1)
+            txt = "REC %ds..." % self._rec_sec
+            tw = disp.str_width(FONT_5X7, txt)
+            disp.draw_str(FONT_5X7, max(4, (128 - tw) // 2), y_offset + 8, txt, 0)
+        else:
+            st = disp.fit_text(FONT_5X7, self._status, 92)
+            disp.draw_str(FONT_5X7, 2, y_offset + 8, st, 1)
+            mode_tag = "LOOP" if self._loop else "1-SH"
+            mw = disp.str_width(FONT_4X6, mode_tag)
+            disp.draw_str(FONT_4X6, 126 - mw, y_offset + 8, mode_tag, 1)
+
+        # Waveform / trim box (y = 24..51, height 28, x = 2..125, inner width 120)
+        bx, by, bw, bh = 2, y_offset + 12, 124, 28
+        disp.rect(bx, by, bw, bh, 1)
+        mid_y = by + bh // 2
+        if self._length and self._peaks:
+            ix = bx + 2
+            iw = 120
+            a = int(iw * self._trim_start)
+            b = int(iw * self._trim_end)
+            # Draw waveform bars; kept region solid, trimmed tails dotted
+            for c in range(iw):
+                h = max(1, int(self._peaks[c] * (bh // 2 - 2)))
+                if a <= c <= b:
+                    disp.vline(ix + c, mid_y - h, h * 2 + 1, 1)
+                elif (c & 1) == 0:
+                    disp.pixel(ix + c, mid_y, 1)
+            # Trim markers
+            disp.vline(ix + a, by + 1, bh - 2, 1)
+            disp.vline(ix + min(iw - 1, b), by + 1, bh - 2, 1)
+        else:
+            disp.hline(bx + 2, mid_y, bw - 4, 1)
+            hint = "BTN2 to record"
+            hw = disp.str_width(FONT_4X6, hint)
+            disp.draw_str(FONT_4X6, (128 - hw) // 2, mid_y - 3, hint, 1)
+
+        # Footer: Gain | Kept duration
+        fy = 62
+        disp.draw_str(FONT_4X6, 2, fy, "GAIN %.1fx" % self._gain, 1)
         if self._length:
-            a = int(w * self._trim_start)
-            b = int(w * self._trim_end)
-            if b > a:
-                disp.fill_rect(a + 1, y + 1, max(1, b - a - 1), 5, 1)
-        disp.draw_str(FONT_4X6, 0, y + 12, "gain %.1fx" % self._gain, 1)
-        if self._length:
-            disp.draw_str(FONT_4X6, 60, y + 12,
-                          "%.2fs %dHz" % (self._length / float(self._rate),
-                                          self._rate), 1)
+            kept_s = (self._trim_end - self._trim_start) * self._length / float(self._rate)
+            rt = "%.2fs" % kept_s
+            rw = disp.str_width(FONT_4X6, rt)
+            disp.draw_str(FONT_4X6, 126 - rw, fy, rt, 1)
+        else:
+            rt = "%ds MAX" % self._rec_sec
+            rw = disp.str_width(FONT_4X6, rt)
+            disp.draw_str(FONT_4X6, 126 - rw, fy, rt, 1)

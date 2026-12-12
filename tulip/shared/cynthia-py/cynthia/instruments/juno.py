@@ -51,18 +51,17 @@ POT_MAP_16 = [
     None,           # 3: HPF (stored as self.hpf, update_cho handles)
     "lfo_rate",     # 4: LFO Rate
     "vcf_lfo",      # 5: LFO Depth (maps to VCF mod depth)
-    None,           # 6: LFO Target (read-only, passed to lfo)
+    "vcf_env",      # 6: Filter Env Depth
     "vcf_freq",     # 7: Filter Cutoff
     "vcf_res",      # 8: Resonance
     "env_a",        # 9: Attack
     "env_d",        # 10: Decay
     "env_s",        # 11: Sustain
     "env_r",        # 12: Release
-    None,           # 13: Delay Level → amy.echo() via config_echo
+    None,           # 13: Delay Level → amy.echo()
     None,           # 14: Delay Time → amy.echo()
-    None,           # 15: Glide → portamento, noise for Juno
+    "portamento",   # 15: Glide → portamento (ms) on DCOs
 ]
-# Friendly knob names for the overlay
 POT_NAMES = [
     "Duty PWM",     # 0
     "Saw",          # 1
@@ -70,7 +69,7 @@ POT_NAMES = [
     "HPF",          # 3
     "LFO Rate",     # 4
     "LFO Depth",    # 5
-    "LFO Target",   # 6
+    "VCF Env",      # 6
     "Cutoff",       # 7
     "Resonance",    # 8
     "Attack",       # 9
@@ -97,8 +96,8 @@ class JunoInstrument:
         self.patch_index = 0
         self.patch = None
         self._started = False
-
-    # --- PatchProvider protocol (§12.1) ---
+        self._delay_lvl = 0.0
+        self._delay_time = 0.25
 
     def count(self):
         return NUM_PATCHES
@@ -254,8 +253,10 @@ class JunoInstrument:
                 return 1.0 if self.patch.saw else 0.0
             if channel == 3:
                 return self.patch.hpf / 3.0
-            if channel == 15:
-                return self.patch.dco_noise
+            if channel == 13:
+                return self._delay_lvl
+            if channel == 14:
+                return self._delay_time
             return None
         v = getattr(self.patch, param, None)
         if v is None:
@@ -264,7 +265,6 @@ class JunoInstrument:
             return float(v)
         except (TypeError, ValueError):
             return None
-
     def pot_c_binding(self, channel):
         """Optional direct C audio-block binding for smooth zero-lag sweeps.
 
@@ -319,32 +319,89 @@ class JunoInstrument:
                 if new_hpf != self.patch.hpf:
                     self.patch.hpf = new_hpf
                     self.patch.update_cho()
-            elif channel == 6:
-                # LFO Target: no direct mapping in JunoPatch.
-                pass
             elif channel == 13:
                 # Delay level -> amy.echo()
-                import amy
+                self._delay_lvl = value
                 if value < 0.05:
                     amy.echo(level=0)
                 else:
-                    amy.echo(level=value, max_delay_ms=3000,
-                              feedback=value * 0.8)
+                    amy.echo(level=value,
+                             delay_ms=max(20, int(self._delay_time * 2000)),
+                             max_delay_ms=3000,
+                             feedback=value * 0.8)
             elif channel == 14:
                 # Delay time
-                import amy
-                if value < 0.05:
-                    amy.echo(level=0)
-                else:
-                    amy.echo(delay_ms=int(value * 2000), max_delay_ms=3000)
-            elif channel == 15:
-                # Glide/portamento -> dco_noise for Juno original.
-                # Just set dco_noise and update.
-                self.patch.dco_noise = value
-                self.patch.update_dco()
+                self._delay_time = value
+                if self._delay_lvl >= 0.05:
+                    amy.echo(level=self._delay_lvl,
+                             delay_ms=max(20, int(value * 2000)),
+                             max_delay_ms=3000,
+                             feedback=self._delay_lvl * 0.8)
+            return
+        if param == "portamento":
+            # Glide: smooth exponential portamento (0 = off, up to ~2.5s)
+            v = 0.0 if value < 0.02 else value
+            self.patch.portamento = v
+            self.patch.update_dco()
             return
         self.patch.set_param(param, value)
 
+    # --- Per-instrument local settings (runtime.open_local_settings) ---
+
+    def local_settings_rows(self):
+        """Extra Juno-specific rows shown in the instrument settings menu."""
+        p = self.patch
+        if p is None:
+            return ()
+        cho_names = ("Off", "I", "II")
+        cho = cho_names[p.chorus] if 0 <= p.chorus < 3 else str(p.chorus)
+        return [
+            ("j_chorus", "Chorus", cho),
+            ("j_noise", "Noise", "%d%%" % int(round(p.dco_noise * 100))),
+            ("j_pwm_src", "PWM Src", "Man" if p.pwm_manual else "LFO"),
+            ("j_vcf_pol", "VCF Env", "Inv" if p.vcf_neg else "Pos"),
+            ("j_vcf_kbd", "VCF Kbd", "%d%%" % int(round(p.vcf_kbd * 100))),
+            ("j_vca_mode", "VCA", "Gate" if p.vca_gate else "Env"),
+            ("j_pulse", "Pulse", "On" if p.pulse else "Off"),
+        ]
+
+    def local_settings_step(self, key, delta):
+        """Adjust one Juno local setting by `delta` (-1/+1)."""
+        p = self.patch
+        if p is None or not delta:
+            return False
+        if key == "j_chorus":
+            p.chorus = (int(p.chorus) + delta) % 3
+            p.update_cho()
+            return True
+        if key == "j_noise":
+            v = max(0.0, min(1.0, p.dco_noise + delta * 0.05))
+            p.dco_noise = round(v, 2)
+            p.update_dco()
+            return True
+        if key == "j_pwm_src":
+            p.pwm_manual = not p.pwm_manual
+            p.update_dco()
+            return True
+        if key == "j_vcf_pol":
+            p.vcf_neg = not p.vcf_neg
+            p.update_vcf()
+            return True
+        if key == "j_vcf_kbd":
+            v = max(0.0, min(1.0, p.vcf_kbd + delta * 0.05))
+            p.vcf_kbd = round(v, 2)
+            p.update_vcf()
+            return True
+        if key == "j_vca_mode":
+            p.vca_gate = not p.vca_gate
+            p.update_env()
+            p.update_vcf()
+            return True
+        if key == "j_pulse":
+            p.pulse = not p.pulse
+            p.update_dco()
+            return True
+        return False
     def on_button(self, button_id):
         """Handle instrument-specific button presses."""
         # Juno has no instrument-specific buttons in the original firmware

@@ -692,20 +692,19 @@ def _draw_menu_list(disp):
         else:
             text = t("settings")
         if idx == sel:
-            disp.fill_rect(0, y - 6, 128, line_h, 1)
+            disp.fill_rect(0, y - 6, 125 if total > visible else 128, line_h, 1)
             disp.draw_str(display.FONT_5X7, 2, y, text, 0)
         else:
             disp.draw_str(display.FONT_5X7, 2, y, text, 1)
 
     # Thin scrollbar when the list is longer than the window.
     if total > visible:
-        track_y, track_h = 14, 48
+        track_y, track_h = 12, 50
         disp.rect(126, track_y, 2, track_h, 1)
         thumb_h = max(4, (visible * track_h) // total)
         denom = total - visible
         off = 0 if denom <= 0 else (top * (track_h - thumb_h)) // denom
         disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
-
 
 def _menu_page_labels():
     """The (label, slug) pairs visible on the current page."""
@@ -1330,7 +1329,8 @@ def _poll_body(tick):
     # holding and moved the mod wheel every time you scrolled a menu.
     joy = surface.joystick()
     ui_open = (_menu_active or _settings_active or _save_menu_active
-               or _patch_list_active or _pots_active)
+               or _patch_list_active or _pots_active or _local_active
+               or _pots_debug)
     if joy is not None:
         jx, jy, j_btn = joy
         if not ui_open:
@@ -1610,8 +1610,13 @@ def _handle_event(ev):
                 _local_activate()
             elif kind == "short_press" and idx == BTN_PATCH_PREV:
                 close_local_settings()
+            elif kind == "long_press" and idx == 4:
+                close_local_settings()
+            elif kind == "short_press" and idx == BTN_OCTAVE_DOWN:
+                _local_step_current(-1)
+            elif kind == "short_press" and idx == BTN_OCTAVE_UP:
+                _local_step_current(1)
             return
-        # Octave buttons have no long-press function (the slot is reserved and
         # unused), so a hold was silently doing NOTHING — which reads as "the
         # button randomly doesn't work" whenever a press ran a little past the
         # 800ms threshold. Demote it to a normal press.
@@ -1778,7 +1783,12 @@ def _handle_event(ev):
 
         if kind != "short_press":
             return
-        if idx == BTN_OCTAVE_DOWN:
+        if idx == 4:
+            # Short joystick click in PLAY opens this instrument's settings
+            # (DX7 operator editor, Juno chorus/noise/VCF/VCA, Sampler rec/loop,
+            # knob map, save). Much cleaner than holding stick down.
+            open_local_settings()
+        elif idx == BTN_OCTAVE_DOWN:
             before = midi.octave_shift()
             now_oct = midi.octave_shift(before - 1)
             _octave_feedback(before, now_oct)
@@ -1787,11 +1797,15 @@ def _handle_event(ev):
             now_oct = midi.octave_shift(before + 1)
             _octave_feedback(before, now_oct)
         elif idx == BTN_PATCH_PREV:
-            print("cynthia: patch", prev_patch())
+            if _engine is not None and hasattr(_engine, "on_button") and _engine.on_button(idx):
+                _draw_ui(force=True)
+            else:
+                print("cynthia: patch", prev_patch())
         elif idx == BTN_PATCH_NEXT:
-            print("cynthia: patch", next_patch())
-
-
+            if _engine is not None and hasattr(_engine, "on_button") and _engine.on_button(idx):
+                _draw_ui(force=True)
+            else:
+                print("cynthia: patch", next_patch())
 
 # --- Settings app (§17) ---------------------------------------------------
 # A peer of the instruments in the menu: same cursor space, its own screen.
@@ -1973,16 +1987,16 @@ def _settings_step(key, kind, delta):
 
 
 def _draw_settings_ui(disp):
-    """Settings list: one row highlighted, value right-aligned, scroll arrows."""
+    """Settings list: inverted title bar + 6 clean rows + right scrollbar."""
     rows = _settings_rows()
     title = t("settings_title")
+    disp.fill_rect(0, 0, 128, 10, 1)
     tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(0, (128 - tw) // 2), 16, title, 1)
-    disp.hline(0, 19, 128, 1)
+    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
 
-    line_h = 8
+    line_h = 9
     visible = 5
-    start_y = 28
+    start_y = 20
     # Keep the highlighted row on screen.
     global _settings_scroll
     if _settings_row < _settings_scroll:
@@ -1990,26 +2004,27 @@ def _draw_settings_ui(disp):
     elif _settings_row >= _settings_scroll + visible:
         _settings_scroll = _settings_row - visible + 1
 
+    total = len(rows)
+    row_w = 124 if total > visible else 128
     from . import settings as _settings
     for i in range(visible):
         ri = _settings_scroll + i
-        if ri >= len(rows):
+        if ri >= total:
             break
         key, kind, label_key = rows[ri]
         y = start_y + i * line_h
         sel = (ri == _settings_row)
 
-        label = disp.fit_text(display.FONT_5X7, _settings_label(label_key), 64)
+        label = disp.fit_text(display.FONT_5X7, _settings_label(label_key), 66)
         if kind in ("back", "action"):
             val = ""
         else:
             val = settings_value_text(key, _settings.get(key))
-            val = disp.fit_text(display.FONT_5X7, val, 50)
-        # 123, not 126: the scrollbar occupies the last two columns.
-        vx = 123 - disp.str_width(display.FONT_5X7, val) if val else 123
+            val = disp.fit_text(display.FONT_5X7, val, 52)
+        vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val) if val else (row_w - 2)
 
         if sel:
-            disp.fill_rect(0, y - 6, 128, line_h, 1)
+            disp.fill_rect(0, y - 7, row_w, line_h, 1)
             disp.draw_str(display.FONT_5X7, 2, y, label, 0)
             if val:
                 disp.draw_str(display.FONT_5X7, vx, y, val, 0)
@@ -2018,17 +2033,13 @@ def _draw_settings_ui(disp):
             if val:
                 disp.draw_str(display.FONT_5X7, vx, y, val, 1)
 
-    # Scrollbar on the right edge. Text glyphs here used to overlap the last
-    # row's value (both were drawn around y=60..63); a 2px bar never collides.
-    total = len(rows)
     if total > visible:
-        track_y, track_h = 22, 40
+        track_y, track_h = 12, 50
         disp.rect(126, track_y, 2, track_h, 1)
         thumb_h = max(4, (visible * track_h) // total)
         denom = total - visible
         off = 0 if denom <= 0 else (_settings_scroll * (track_h - thumb_h)) // denom
         disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
-
 
 def _handle_joystick_settings(jx, jy):
     """Vertical = move between rows; horizontal = step the value."""
@@ -2755,9 +2766,9 @@ def _param_name(ch):
 def _draw_pots_edit(disp):
     """Assignment editor: physical pot -> engine parameter channel."""
     title = t("knob_map")
+    disp.fill_rect(0, 0, 128, 10, 1)
     tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(0, (128 - tw) // 2), 9, title, 1)
-    disp.hline(0, 11, 128, 1)
+    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
 
     line_h = 10
     visible = 5
@@ -2774,13 +2785,16 @@ def _draw_pots_edit(disp):
             break
         row_y = 12 + i * line_h
         target = _knob_map[idx] if idx < len(_knob_map) else idx
-        text = "P%02d %s" % (idx + 1, _param_name(target))
-        text = disp.fit_text(display.FONT_5X7, text, 120)
+        left = "P%02d" % (idx + 1)
+        right = disp.fit_text(display.FONT_5X7, _param_name(target), 94)
+        rx = 122 - disp.str_width(display.FONT_5X7, right)
         if idx == _pots_sel:
-            disp.fill_rect(0, row_y, 128, line_h, 1)
-            disp.draw_str(display.FONT_5X7, 2, row_y + 8, text, 0)
+            disp.fill_rect(0, row_y, 124, line_h, 1)
+            disp.draw_str(display.FONT_5X7, 2, row_y + 8, left, 0)
+            disp.draw_str(display.FONT_5X7, max(26, rx), row_y + 8, right, 0)
         else:
-            disp.draw_str(display.FONT_5X7, 2, row_y + 8, text, 1)
+            disp.draw_str(display.FONT_5X7, 2, row_y + 8, left, 1)
+            disp.draw_str(display.FONT_5X7, max(26, rx), row_y + 8, right, 1)
 
     if total > visible:
         track_y, track_h = 12, 50
@@ -2789,7 +2803,6 @@ def _draw_pots_edit(disp):
         denom = total - visible
         off = 0 if denom <= 0 else (top * (track_h - thumb_h)) // denom
         disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
-
 
 def _handle_joystick_pots(jx, jy):
     """Edit mode: up/down select a pot, left/right change its target."""
@@ -2946,25 +2959,21 @@ def _do_save_current_patch():
 
 
 def _draw_save_menu_ui(disp):
-    """Draw SAVE PATCH / Save / Cancel, matching C++ drawSaveMenu()."""
+    """Draw SAVE PATCH dialog with inverted title bar and crisp Save/Cancel buttons."""
     title = t("save_patch")
+    disp.fill_rect(0, 0, 128, 10, 1)
     title_w = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(0, (128 - title_w) // 2), 18, title, 1)
+    disp.draw_str(display.FONT_5X7, max(2, (128 - title_w) // 2), 8, title, 0)
 
     cur = _engine.get_patch_name() if _engine and hasattr(_engine, "get_patch_name") else "---"
-    # The patch name itself is user content: never translated, only the label.
-    # Clamped: a long user-typed name used to run off the panel.
-    line = t("patch_name") + ": " + str(cur)
-    disp.draw_str(display.FONT_5X7, 2, 28,
-                  disp.fit_text(display.FONT_5X7, line, 124), 1)
+    line = disp.fit_text(display.FONT_5X7, str(cur), 120)
+    lw = disp.str_width(display.FONT_5X7, line)
+    disp.draw_str(display.FONT_5X7, max(2, (128 - lw) // 2), 26, line, 1)
 
-    btn_y, btn_w, btn_h = 40, 40, 14
+    btn_y, btn_w, btn_h = 40, 52, 16
     btn_gap = (128 - 2 * btn_w) // 3
 
-    # Save button. Translated labels vary in width ("Сохранить" is much wider
-    # than "Save"), so measure the ACTIVE label and clip it to the button —
-    # otherwise a longer translation overflows a 40px box.
-    save_lbl = disp.fit_text(display.FONT_5X7, t("save"), btn_w - 2)
+    save_lbl = disp.fit_text(display.FONT_5X7, t("save"), btn_w - 4)
     save_x = btn_gap
     save_tx = save_x + (btn_w - disp.str_width(display.FONT_5X7, save_lbl)) // 2
     if _save_menu_save_selected:
@@ -2974,8 +2983,7 @@ def _draw_save_menu_ui(disp):
         disp.rect(save_x, btn_y, btn_w, btn_h, 1)
         disp.draw_str(display.FONT_5X7, save_tx, btn_y + 11, save_lbl, 1)
 
-    # Cancel button
-    cancel_lbl = disp.fit_text(display.FONT_5X7, t("cancel"), btn_w - 2)
+    cancel_lbl = disp.fit_text(display.FONT_5X7, t("cancel"), btn_w - 4)
     cancel_x = 2 * btn_gap + btn_w
     cancel_tx = cancel_x + (btn_w - disp.str_width(display.FONT_5X7, cancel_lbl)) // 2
     if not _save_menu_save_selected:
@@ -2984,7 +2992,6 @@ def _draw_save_menu_ui(disp):
     else:
         disp.rect(cancel_x, btn_y, btn_w, btn_h, 1)
         disp.draw_str(display.FONT_5X7, cancel_tx, btn_y + 11, cancel_lbl, 1)
-
 
 def _handle_joystick_save_menu(jx, jy):
     """LEFT selects Save, RIGHT selects Cancel (edge-triggered)."""
@@ -3018,21 +3025,31 @@ def _select_current_patch_list_item():
 
 
 def _draw_patch_list_ui(disp):
-    """Draw patch list view with 5 visible lines, matching C++ drawPatchList()."""
-    # Folder labels are chrome -> translated. The patch names beside them are
-    # user/ROM content -> never translated.
-    folder_label = t("user") if _patch_list_user else t("default")
-    folder_w = disp.str_width(display.FONT_5X7, folder_label)
-    disp.draw_str(display.FONT_5X7, max(0, (128 - folder_w) // 2), 18, folder_label, 1)
+    """Draw patch list view: tabs at top ([Default] / [User]) + 5 rows + scrollbar."""
+    # Compact tab bar at y=0..10 (full-screen view, no double header)
+    for tab_i, (is_u, lbl) in enumerate(((False, t("default")), (True, t("user")))):
+        tx = tab_i * 64
+        active = (_patch_list_user == is_u)
+        txt = disp.fit_text(display.FONT_5X7, lbl.strip("[]"), 60)
+        tw = disp.str_width(display.FONT_5X7, txt)
+        if active:
+            disp.fill_rect(tx, 0, 64, 10, 1)
+            disp.draw_str(display.FONT_5X7, tx + (64 - tw) // 2, 8, txt, 0)
+        else:
+            disp.rect(tx, 0, 64, 10, 1)
+            disp.draw_str(display.FONT_5X7, tx + (64 - tw) // 2, 8, txt, 1)
 
     count = len(_patch_list_items)
     if count == 0:
-        disp.draw_str(display.FONT_5X7, 30, 35, t("empty"), 1)
+        em = t("empty")
+        ew = disp.str_width(display.FONT_5X7, em)
+        disp.draw_str(display.FONT_5X7, max(0, (128 - ew) // 2), 38, em, 1)
         return
 
     visible_lines = 5
-    line_h = 8
-    start_y = 26
+    line_h = 10
+    start_y = 20
+    row_w = 124 if count > visible_lines else 128
 
     scroll_offset = 0
     if _patch_list_cursor >= visible_lines:
@@ -3047,23 +3064,21 @@ def _draw_patch_list_ui(disp):
 
         idx_val, patch_name = _patch_list_items[item_idx]
         line_str = "%3d %s" % (idx_val + 1 if not _patch_list_user else idx_val, patch_name)
-        # Patch names are user-typed, so they can be arbitrarily long; at x=2 the
-        # usable width is 124px and a long name ("255 Very Long Patch Name Here"
-        # = 144px) ran off the panel. Trim to fit instead of clipping mid-glyph.
-        line_str = disp.fit_text(display.FONT_5X7, line_str, 124)
+        line_str = disp.fit_text(display.FONT_5X7, line_str, row_w - 4)
 
         if is_cur:
-            disp.fill_rect(0, y_pos - 6, 128, line_h, 1)
+            disp.fill_rect(0, y_pos - 7, row_w, line_h, 1)
             disp.draw_str(display.FONT_5X7, 2, y_pos, line_str, 0)
         else:
             disp.draw_str(display.FONT_5X7, 2, y_pos, line_str, 1)
 
-    # Scrollbar on right edge
     if count > visible_lines:
-        bar_h = max(4, (visible_lines * line_h * visible_lines) // count)
-        bar_y = start_y + (scroll_offset * (visible_lines * line_h - bar_h)) // (count - visible_lines)
-        disp.fill_rect(125, bar_y, 3, bar_h, 1)
-
+        track_y, track_h = 12, 50
+        disp.rect(126, track_y, 2, track_h, 1)
+        bar_h = max(4, (visible_lines * track_h) // count)
+        denom = count - visible_lines
+        bar_y = track_y + (0 if denom <= 0 else (scroll_offset * (track_h - bar_h)) // denom)
+        disp.fill_rect(126, bar_y, 2, bar_h, 1)
 
 
 def mark_dirty():
@@ -3086,14 +3101,26 @@ def _draw_ui(force=False):
         return
     disp.fill(0)
 
-    # The pots and local-settings screens are full-panel views (they draw their
-    # own titles), so they must not sit under the normal header.
+    # Full-panel screens draw their own inverted title/tab bar at y=0..10 so
+    # they never stack a redundant double header above the list.
     if _pots_debug:
         _draw_pot_debug(disp)
         disp.show()
         return
     if _local_active:
         _draw_local_ui(disp)
+        disp.show()
+        return
+    if _settings_active:
+        _draw_settings_ui(disp)
+        disp.show()
+        return
+    if _save_menu_active:
+        _draw_save_menu_ui(disp)
+        disp.show()
+        return
+    if _patch_list_active:
+        _draw_patch_list_ui(disp)
         disp.show()
         return
     if _pots_active:
@@ -3103,7 +3130,6 @@ def _draw_ui(force=False):
             _draw_pots_ui(disp)
         disp.show()
         return
-
     # Always draw header (C++ _drawHeader before everything).
     # Prefer the instrument's friendly name from meta.json ("Juno-106") over the
     # folder slug ("juno") — the REPL menu already shows the friendly one, so the
@@ -3122,23 +3148,14 @@ def _draw_ui(force=False):
     show_overlay = (_last_knob_ch >= 0 and _time.ticks_diff(_time.ticks_ms(), _last_knob_time) < 500)
 
     if show_overlay:
-        # Universal param name — engine can override with pot_name().
+        # Clean knob overlay: left = param name (clipped so it never hits right value),
+        # right = value (percentage or discrete label), bottom = 2px progress/step bar.
         if _engine is not None and hasattr(_engine, "pot_name"):
             _pname = _engine.pot_name(_last_knob_ch)
         elif 0 <= _last_knob_ch < len(_POT_NAME_KEYS):
             _pname = t(_POT_NAME_KEYS[_last_knob_ch])
         else:
             _pname = "Ch %d" % _last_knob_ch
-        disp.draw_str(display.FONT_5X7, 2, 7, _pname, 1)
-        # Value display: the PARAMETER's value, never the knob's physical angle.
-        #
-        # Endless knobs report ROTATION, and their physical angle wraps 360->0,
-        # so showing surface.knobs() made this readout jump from 100% to 0% in
-        # the middle of a turn, and disagree with the instrument's own screen
-        # (which draws the patch field) - the "Juno UI is out of sync with the
-        # top bar" report. Reading it back from the engine when it can also
-        # picks up quantisation (HPF's 4 steps, saw on/off), so the header and
-        # the instrument screen are the same number by construction.
         val = None
         if _engine is not None and _last_knob_ch >= 0 and hasattr(_engine, "get_pot"):
             try:
@@ -3155,19 +3172,25 @@ def _draw_ui(force=False):
                 disc = None
         disp.hline(0, 10, display.WIDTH, 1)
         if disc is not None:
-            # Discrete parameter: show its label right-aligned and segmented
-            # step blocks on the bar instead of a continuous percentage.
             d_label, step_idx, num_steps = disc
-            d_txt = str(d_label)
-            d_w = disp.str_width(display.FONT_5X7, d_txt)
-            disp.draw_str(display.FONT_5X7, max(96, 126 - d_w), 7, d_txt, 1)
+            r_txt = str(d_label)
+            r_w = disp.str_width(display.FONT_5X7, r_txt)
+            disp.draw_str(display.FONT_5X7, max(76, 126 - r_w), 7, r_txt, 1)
+            p_txt = disp.fit_text(display.FONT_5X7, _pname, max(40, 122 - r_w))
+            disp.draw_str(display.FONT_5X7, 2, 7, p_txt, 1)
             if num_steps and num_steps > 0:
-                gap = 2
+                gap = 1 if num_steps > 10 else 2
                 seg_w = max(2, (126 - gap * (num_steps - 1)) // num_steps)
                 for s_i in range(num_steps):
                     sx = 1 + s_i * (seg_w + gap)
+                    if sx >= 127:
+                        break
                     if s_i <= step_idx:
                         disp.fill_rect(sx, 9, seg_w, 1, 1)
+            elif val is not None:
+                bw = int(126 * max(0.0, min(1.0, val)))
+                if bw > 0:
+                    disp.fill_rect(1, 9, bw, 1, 1)
         elif val is not None:
             if val < 0.0:
                 val = 0.0
@@ -3175,15 +3198,15 @@ def _draw_ui(force=False):
                 val = 1.0
             v_txt = "%d%%" % int(round(val * 100))
             v_w = disp.str_width(display.FONT_5X7, v_txt)
-            disp.draw_str(display.FONT_5X7, max(96, 126 - v_w), 7, v_txt, 1)
+            disp.draw_str(display.FONT_5X7, max(92, 126 - v_w), 7, v_txt, 1)
+            p_txt = disp.fit_text(display.FONT_5X7, _pname, max(40, 122 - v_w))
+            disp.draw_str(display.FONT_5X7, 2, 7, p_txt, 1)
             bw = int(126 * val)
             if bw > 0:
                 disp.fill_rect(1, 9, bw, 1, 1)
-        # Center: instrument name
-        text_w = disp.str_width(display.FONT_RESOLEDBOLD, inst_title)
-        start_x = max(0, (display.WIDTH - text_w) // 2)
-        disp.draw_str(display.FONT_RESOLEDBOLD, start_x, 7, inst_title, 1)
-        # (the one-pixel bar under the row is drawn above, from `disc` or `val`)
+        else:
+            p_txt = disp.fit_text(display.FONT_5X7, _pname, 124)
+            disp.draw_str(display.FONT_5X7, 2, 7, p_txt, 1)
     else:
         # Normal header: battery voltage, not joystick
         batt_v = None
@@ -3213,14 +3236,8 @@ def _draw_ui(force=False):
         disp.draw_app_bar(t("settings"), selected=(_menu_row == SETTINGS_ROW))
         disp.show()
         return
-    if _settings_active:
-        _draw_settings_ui(disp)
-        disp.show()
-        return
     _g = _gestures.active()
     if _g is not None:
-        # Any hold gesture shows its own label and progress, so adding a
-        # gesture never needs another branch here.
         _label = _g.label() if callable(_g.label) else (_g.label or _g.name)
         disp.fill(0)
         tw = disp.str_width(display.FONT_5X7, _label)
@@ -3231,17 +3248,6 @@ def _draw_ui(force=False):
             disp.fill_rect(16, 36, w, 6, 1)
         disp.show()
         return
-
-    if _save_menu_active:
-        _draw_save_menu_ui(disp)
-        disp.show()
-        return
-    if _patch_list_active:
-        _draw_patch_list_ui(disp)
-        disp.show()
-        return
-
-
     if _engine is None or not hasattr(_engine, "draw_ui"):
         return
 
@@ -3433,15 +3439,28 @@ _knob_map = list(range(16))
 
 
 def _local_rows():
-    return [
-        ("patch", "patch", "patch"),
-        ("knobs", "action", "knob_map"),
-        ("save", "action", "save_patch"),
-        ("global", "action", "settings"),
-        ("back", "action", "back"),
-    ]
+    """Rows for the per-instrument settings panel.
 
-
+    Starts with any instrument-specific parameters exposed by
+    `engine.local_settings_rows()` (e.g. DX7 full 6-operator editor, Juno
+    chorus/noise/VCF/VCA, Sampler rec/loop), followed by standard rows.
+    Row tuple: (key, kind, label_or_key, value_str_or_None).
+    """
+    rows = []
+    if _engine is not None and hasattr(_engine, "local_settings_rows"):
+        try:
+            for item in _engine.local_settings_rows():
+                k, lbl, val = item[0], item[1], item[2]
+                rows.append((k, "eng", lbl, val))
+        except Exception:
+            pass
+    rows.append(("patch", "patch", "patch", None))
+    rows.append(("knobs", "action", "knob_map", None))
+    if _engine is not None and hasattr(_engine, "save_patch_state"):
+        rows.append(("save", "action", "save_patch", None))
+    rows.append(("global", "action", "settings", None))
+    rows.append(("back", "action", "back", None))
+    return rows
 def _inst_state_path():
     return "/user/instruments/%s/state.json" % _name if _name else None
 
@@ -3495,7 +3514,6 @@ def _save_knob_map():
 
 def open_local_settings():
     global _local_active, _local_row, _local_scroll
-    _stick_armed[0] = False     # must release the stick before it fires again
     _local_active = True
     _local_row = 0
     _local_scroll = 0
@@ -3515,54 +3533,85 @@ def is_local_settings_active():
 
 
 def _draw_local_ui(disp):
-    title = (_name_label or _name or "CYNTHIA").upper()
-    title = disp.fit_text(display.FONT_5X7, title, 120)
+    """Full-screen per-instrument settings with inverted title bar + 5 rows."""
+    title = (_name_label or _name or "CYNTHIA").upper() + " " + t("settings")[:3]
+    title = disp.fit_text(display.FONT_5X7, title, 122)
+    disp.fill_rect(0, 0, 128, 10, 1)
     tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(0, (128 - tw) // 2), 16, title, 1)
-    disp.hline(0, 19, 128, 1)
+    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
 
     rows = _local_rows()
-    line_h = 8
+    total = len(rows)
+    line_h = 10
     visible = 5
-    start_y = 28
-    global _local_scroll
+    start_y = 20
+    global _local_row, _local_scroll
+    if _local_row >= total:
+        _local_row = max(0, total - 1)
     if _local_row < _local_scroll:
         _local_scroll = _local_row
     elif _local_row >= _local_scroll + visible:
         _local_scroll = _local_row - visible + 1
 
+    row_w = 124 if total > visible else 128
     for i in range(visible):
         ri = _local_scroll + i
-        if ri >= len(rows):
+        if ri >= total:
             break
-        key, kind, label_key = rows[ri]
+        key, kind, label_or_key, eng_val = rows[ri]
         y = start_y + i * line_h
         sel = (ri == _local_row)
-        label = disp.fit_text(display.FONT_5X7, t(label_key), 62)
-        if key == "patch":
-            val = current_patch_name() or "---"
-            val = disp.fit_text(display.FONT_5X7, str(val), 58)
+        if kind == "eng":
+            label = disp.fit_text(display.FONT_5X7, str(label_or_key), 68)
+            val = disp.fit_text(display.FONT_5X7, str(eng_val), 52) if eng_val is not None else ""
         else:
-            val = ""
+            label = disp.fit_text(display.FONT_5X7, t(label_or_key), 68)
+            if key == "patch":
+                val = disp.fit_text(display.FONT_5X7, str(current_patch_name() or "---"), 54)
+            else:
+                val = ""
         if sel:
-            disp.fill_rect(0, y - 6, 126, line_h, 1)
+            disp.fill_rect(0, y - 7, row_w, line_h, 1)
             disp.draw_str(display.FONT_5X7, 2, y, label, 0)
             if val:
-                vx = 122 - disp.str_width(display.FONT_5X7, val)
-                disp.draw_str(display.FONT_5X7, max(62, vx), y, val, 0)
+                vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val)
+                disp.draw_str(display.FONT_5X7, max(64, vx), y, val, 0)
         else:
             disp.draw_str(display.FONT_5X7, 2, y, label, 1)
             if val:
-                vx = 122 - disp.str_width(display.FONT_5X7, val)
-                disp.draw_str(display.FONT_5X7, max(62, vx), y, val, 1)
+                vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val)
+                disp.draw_str(display.FONT_5X7, max(64, vx), y, val, 1)
 
-    if len(rows) > visible:
-        track_y, track_h = 22, 40
+    if total > visible:
+        track_y, track_h = 12, 50
         disp.rect(126, track_y, 2, track_h, 1)
-        thumb_h = max(4, (visible * track_h) // len(rows))
-        denom = len(rows) - visible
+        thumb_h = max(4, (visible * track_h) // total)
+        denom = total - visible
         off = 0 if denom <= 0 else (_local_scroll * (track_h - thumb_h)) // denom
         disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
+
+
+def _local_step_current(delta):
+    """Step the currently selected local-settings row by `delta` (-1/+1)."""
+    rows = _local_rows()
+    if not (0 <= _local_row < len(rows)):
+        return False
+    key, kind = rows[_local_row][0], rows[_local_row][1]
+    if kind == "eng" and _engine is not None and hasattr(_engine, "local_settings_step"):
+        if _engine.local_settings_step(key, delta):
+            if _rel_pots:
+                _seed_pot_positions()
+            _push_led_levels()
+            _draw_ui(force=True)
+            return True
+    elif key == "patch":
+        if delta > 0:
+            next_patch()
+        else:
+            prev_patch()
+        _draw_ui(force=True)
+        return True
+    return False
 
 
 def _local_activate():
@@ -3570,8 +3619,13 @@ def _local_activate():
     rows = _local_rows()
     if not (0 <= _local_row < len(rows)):
         return
-    key = rows[_local_row][0]
-    if key == "back":
+    key, kind = rows[_local_row][0], rows[_local_row][1]
+    if kind == "eng":
+        _local_step_current(1)
+    elif key == "patch":
+        close_local_settings()
+        _toggle_patch_list()
+    elif key == "back":
         close_local_settings()
     elif key == "knobs":
         close_local_settings()
@@ -3604,14 +3658,10 @@ def _handle_joystick_local(jx, jy):
             _local_row = new_row
             changed = True
 
-    if rows[_local_row][0] == "patch":
-        dx = _joy_axis(0, jx, now)
-        if dx > 0:
-            next_patch()
-            changed = True
-        elif dx < 0:
-            prev_patch()
-            changed = True
+    dx = _joy_axis(0, jx, now)
+    if dx and 0 <= _local_row < len(rows):
+        if _local_step_current(dx):
+            return
 
     if changed:
         _draw_ui(force=True)
@@ -3625,28 +3675,12 @@ def _handle_joystick_local(jx, jy):
 def _ui_free():
     return not (_menu_active or _settings_active or _save_menu_active
                 or _patch_list_active or _pots_active or _local_active
-                or _STOP_POLL or not _running)
+                or _pots_debug or _STOP_POLL or not _running)
 
 
 def _both_octave_held():
     b = surface.buttons()
     return bool(b.get("octave_down") and b.get("octave_up"))
-
-
-# The stick must return to centre once between uses of the hold-down gesture.
-# Without this, leaving local settings while still holding the stick down
-# re-opens it 1.2s later, forever.
-_stick_armed = [True]
-
-
-def _stick_down():
-    joy = surface.joystick()
-    if joy is None:
-        return False
-    if joy[1] > 0.4:
-        _stick_armed[0] = True
-        return False
-    return _stick_armed[0] and joy[1] < 0.2
 
 
 _gestures = gestures.GestureSet([
@@ -3655,14 +3689,7 @@ _gestures = gestures.GestureSet([
         "calibrate", _both_octave_held, CALIBRATE_CHORD_MS, calibrate_ui,
         label=lambda: t("calibrate"),
         enabled=lambda: not _STOP_POLL),
-    # Hold the stick down for the instrument's own settings. Requires the UI to
-    # be idle so it cannot fire while navigating a menu.
-    gestures.HoldGesture(
-        "local", _stick_down, 1200, open_local_settings,
-        label=lambda: t("instrument_settings"),
-        enabled=_ui_free),
 ])
-
 
 def _gesture_active(name):
     """True while gesture `name` is being held (used to suppress its inputs)."""

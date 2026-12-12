@@ -108,6 +108,15 @@ All six are the same pattern: add `|| defined(CYNTHIA)` to an existing guard.
    mp_sched_schedule(MP_OBJ_FROM_PTR(&tulip_pcm_load_file_obj), mp_const_none);
    ```
 
+### amy/src/amy.c — 1 site (filter_logfreq upper clamp)
+
+**`MAX_FILTER_LOGFREQ` in `hold_and_modify()`** (~line 1980): AMY's `freq_of_logfreq()`
+calls `exp2_lut(F2S(logfreq - 2.0f))` in s8.23 fixed point, which wraps negative at
+`logfreq >= 10.0` (e.g. Juno full cutoff + positive VCF EG + high note), flipping the
+biquad ratio violently between 4.4 Hz and 19.8 kHz and causing full-scale digital
+clipping. Clamping `filter_logfreq` to `5.5f` (~19.9 kHz, matching `filters.c`'s
+`0.45 * 44100` ceiling) eliminates the overflow with zero audible change on valid cutoffs.
+
 ---
 
 ## 2. tulipcc patches (tulip/shared/amy_connector.c — 4 hook guards)

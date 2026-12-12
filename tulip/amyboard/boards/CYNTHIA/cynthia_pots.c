@@ -934,7 +934,12 @@ void cynthia_pots_audio_tick(void) {
         if (kind == POT_BIND_JUNO_VCF_FREQ) {
             // Matches amy/juno.py update_vcf():
             // hz = 13.0 * 2^(0.0938 * 127 * val + aux), where aux = 0.75 * vcf_kbd
+            // Cap at 19800 Hz (biquad ceiling f=0.45*44100 = 19845 Hz): higher
+            // logfreq values add with EG0/kbd > 10.0 and wrap AMY's s8.23
+            // exp2_lut() negative, slamming the filter between 4.4 Hz and 19.8 kHz
+            // with full-scale 32767 digital distortion.
             float hz = 13.0f * exp2f(11.9126f * val + aux);
+            if (hz > 19800.0f) hz = 19800.0f;
             mapped = logfreq_of_freq(hz);
         } else if (kind == POT_BIND_JUNO_VCF_RES) {
             // Matches amy/juno.py to_resonance(): 0.7 * 2^(4.0 * val)
@@ -961,6 +966,9 @@ void cynthia_pots_audio_tick(void) {
         }
     }
 }
+
+// Clamp filter_logfreq_coefs on active synths before AMY's exp2_lut wrap (>=10.0)
+// is unnecessary if AMY itself clamps MAX_FILTER_LOGFREQ; see amy/src/amy.c.
 
 #else // Host unit test accessors (non-ESP_PLATFORM)
 

@@ -27,6 +27,53 @@ LAST_INSTRUMENT = "/user/last_instrument.txt"
 # copies them into /user/instruments/ the first time they are missing.
 BUNDLED_INSTRUMENTS_DIR = "/sys/instruments"
 
+# Frozen fallback specs for built-in CYNTHIA instruments so firmware-only
+# flashes (`idf.py flash`, without reflashing the `/sys` LittleFS partition)
+# still seed newly added built-ins like Sampler into `/user/instruments/`.
+_BUILTIN_FALLBACKS = (
+    (
+        "juno",
+        '{\n  "name": "juno",\n  "author": "CYNTHIA",\n  "tags": ["synth", "juno", "analog", "poly"]\n}\n',
+        "# CYNTHIA instrument: Juno-106\n"
+        "import amy\n"
+        "from cynthia.instruments.juno import JunoInstrument\n"
+        "_engine = JunoInstrument()\n"
+        "_engine.start()\n"
+        "def cynthia_instrument():\n"
+        "    return _engine\n"
+        "def loop(tick):\n"
+        "    pass\n"
+        '_auto_generated_knobs = """\n"""\n',
+    ),
+    (
+        "dx7",
+        '{\n  "name": "DX7",\n  "author": "CYNTHIA",\n  "tags": ["synth", "fm", "dx7", "poly"]\n}\n',
+        "# CYNTHIA instrument: DX7\n"
+        "import amy\n"
+        "from cynthia.instruments.dx7 import DX7Instrument\n"
+        "_engine = DX7Instrument()\n"
+        "_engine.start()\n"
+        "def cynthia_instrument():\n"
+        "    return _engine\n"
+        "def loop(tick):\n"
+        "    pass\n"
+        '_auto_generated_knobs = """\n"""\n',
+    ),
+    (
+        "sampler",
+        '{\n  "name": "Sampler",\n  "author": "CYNTHIA",\n  "tags": ["sampler", "mic", "recording"]\n}\n',
+        "# CYNTHIA instrument: Sampler\n"
+        "import amy\n"
+        "from cynthia.instruments.sampler import SamplerInstrument\n"
+        "_engine = SamplerInstrument()\n"
+        "_engine.start()\n"
+        "def cynthia_instrument():\n"
+        "    return _engine\n"
+        "def loop(tick):\n"
+        "    pass\n"
+        '_auto_generated_knobs = """\n"""\n',
+    ),
+)
 
 def _ensure_dirs():
     for path in (INSTRUMENTS_DIR, "/user/current"):
@@ -58,12 +105,13 @@ def _refresh_meta(src_dir, dst_dir):
 
 def seed_defaults():
     """Copy bundled instruments from /sys/instruments/ into /user/instruments/
-    for any that are not already present. Idempotent."""
+    for any that are not already present, plus frozen fallbacks for built-ins
+    not yet on /sys. Idempotent."""
     _ensure_dirs()
     try:
         bundled = os.listdir(BUNDLED_INSTRUMENTS_DIR)
     except OSError:
-        return
+        bundled = ()
     for name in bundled:
         src = BUNDLED_INSTRUMENTS_DIR + "/" + name
         dst = INSTRUMENTS_DIR + "/" + name
@@ -72,13 +120,6 @@ def seed_defaults():
             open(src + "/sketch.py", "r").close()
         except OSError:
             continue
-        # Already installed? Refresh the bundled DISPLAY METADATA but leave the
-        # sketch alone. Without this, a firmware that renames an instrument
-        # ("Juno-106" -> "juno") can never take effect on a board that was
-        # seeded once, because the folder exists and seed_defaults used to skip
-        # it wholesale. meta.json is shipped data, not user data (users name
-        # patches, not instrument folders), so overwriting it is safe; sketch.py
-        # is not, since a user may have edited it.
         try:
             open(dst + "/sketch.py", "r").close()
             _refresh_meta(src, dst)
@@ -97,7 +138,26 @@ def seed_defaults():
                     f.write(data)
             except OSError:
                 pass
-
+    # Ensure every frozen built-in instrument exists even if /sys was flashed
+    # from an older filesystem image before that instrument was added.
+    for name, meta_json, sketch_src in _BUILTIN_FALLBACKS:
+        dst = INSTRUMENTS_DIR + "/" + name
+        try:
+            if os.stat(dst + "/sketch.py")[6] > 0:
+                continue
+        except OSError:
+            pass
+        try:
+            os.mkdir(dst)
+        except OSError:
+            pass
+        try:
+            with open(dst + "/sketch.py", "w") as f:
+                f.write(sketch_src)
+            with open(dst + "/meta.json", "w") as f:
+                f.write(meta_json)
+        except OSError:
+            pass
 
 def list_instruments():
     """Return sorted list of instrument folder names with a usable sketch.py.
