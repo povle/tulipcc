@@ -188,9 +188,14 @@ typedef struct {
 
 static pot_bind_t s_binds[POTS_NUM];
 static volatile uint32_t s_bind_mask = 0;
+// Bits set here temporarily suppress direct C audio-block writes for those pots
+// (used when a menu screen claims specific knobs so turning them doesn't also
+// move a C-bound synth parameter like Juno VCF).
+static volatile uint32_t s_bind_suppress_mask = 0;
 
 static inline void pots_apply_bind_delta_locked(int idx, float delta_deg) {
     if (!(s_bind_mask & (1U << idx))) return;
+    if (s_bind_suppress_mask & (1U << idx)) return;
     pot_bind_t *b = &s_binds[idx];
     if (b->kind == POT_BIND_NONE) return;
     float v = b->target + ((float)b->sign) * (delta_deg / 360.0f);
@@ -931,6 +936,12 @@ void cynthia_pots_clear_binds(void) {
     taskENTER_CRITICAL(&s_pots_mux);
     memset(s_binds, 0, sizeof(s_binds));
     s_bind_mask = 0;
+    taskEXIT_CRITICAL(&s_pots_mux);
+}
+
+void cynthia_pots_set_bind_suppress(uint32_t mask) {
+    taskENTER_CRITICAL(&s_pots_mux);
+    s_bind_suppress_mask = mask;
     taskEXIT_CRITICAL(&s_pots_mux);
 }
 

@@ -788,6 +788,7 @@ extern void cynthia_pots_reset_travel(void);
 extern void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, int osc_off,
                                     int sign, float init_val, float aux, float alpha);
 extern void cynthia_pots_clear_binds(void);
+extern void cynthia_pots_set_bind_suppress(uint32_t mask);
 extern int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len);
 extern int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force);
 extern uint32_t cynthia_mic_record(uint32_t seconds);
@@ -870,6 +871,7 @@ static inline void cynthia_pots_bind_param(int pot_idx, int kind, int synth_id, 
     (void)sign; (void)init_val; (void)aux; (void)alpha;
 }
 static inline void cynthia_pots_clear_binds(void) {}
+static inline void cynthia_pots_set_bind_suppress(uint32_t mask) { (void)mask; }
 static inline int cynthia_i2c_write(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len) { (void)port; (void)addr; (void)buf; (void)len; return -1; }
 static inline int cynthia_display_flush(uint8_t port, uint8_t addr, const uint8_t *buf, uint32_t len, bool force) { (void)port; (void)addr; (void)buf; (void)len; (void)force; return -1; }
 static inline uint32_t cynthia_mic_record(uint32_t seconds) { (void)seconds; return 0; }
@@ -1162,6 +1164,11 @@ STATIC mp_obj_t tulip_cynthia_pots_clear_binds(void) {
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_pots_clear_binds_obj, tulip_cynthia_pots_clear_binds);
+STATIC mp_obj_t tulip_cynthia_pots_set_bind_suppress(mp_obj_t mask_obj) {
+    cynthia_pots_set_bind_suppress((uint32_t)mp_obj_get_int(mask_obj));
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(tulip_cynthia_pots_set_bind_suppress_obj, tulip_cynthia_pots_set_bind_suppress);
 
 STATIC mp_obj_t tulip_cynthia_i2c_write(mp_obj_t port_obj, mp_obj_t addr_obj, mp_obj_t buf_obj) {
     int port = mp_obj_get_int(port_obj);
@@ -2499,6 +2506,7 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_reset_travel), MP_ROM_PTR(&tulip_cynthia_pots_reset_travel_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_bind), MP_ROM_PTR(&tulip_cynthia_pots_bind_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_pots_clear_binds), MP_ROM_PTR(&tulip_cynthia_pots_clear_binds_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_pots_set_bind_suppress), MP_ROM_PTR(&tulip_cynthia_pots_set_bind_suppress_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_i2c_write), MP_ROM_PTR(&tulip_cynthia_i2c_write_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_display_flush), MP_ROM_PTR(&tulip_cynthia_display_flush_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_record), MP_ROM_PTR(&tulip_cynthia_mic_record_obj) },

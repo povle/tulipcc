@@ -59,6 +59,11 @@ _COL_CUR_EMPTY  = (220, 80, 0)     # cursor on an empty step: warm orange
 _COL_STEP_ON    = (0, 105, 255)    # programmed step: deep cyan-blue
 _COL_STEP_EMPTY = (14, 14, 14)     # empty step within length: subtle guide dot
 _COL_OFF        = (0, 0, 0)        # step beyond loop length: off
+# Menu-owned knob color: bright magenta/purple so active menu knobs stand out
+# clearly from normal white synth knobs and green/blue sequencer step LEDs.
+_COL_KNOB_PARAM = (220, 0, 255)    # K1..K4 (BPM/Len/Div/Gate), K6 (Vel)
+_COL_KNOB_NAV   = (180, 60, 255)   # K5 (Step cursor scrub)
+_COL_KNOB_ACT   = (255, 90, 255)   # recently turned menu knob flash
 
 
 def note_name(n):
@@ -97,7 +102,10 @@ class StepSequencer:
         # land on the same step, then the cursor advances automatically.
         self._rec_held = set()
         self._rec_step = -1
-
+        # Fractional rotation accumulators for direct knob control (K1..K6)
+        self._knob_acc = [0.0] * 6
+        self._last_knob = -1
+        self._last_knob_until = 0
         # Preallocated 16-entry LED overlay buffers (zero allocation in poll)
         self._led_buf_ui = [_COL_OFF] * MAX_STEPS
         self._led_buf_bg = [None] * MAX_STEPS
@@ -280,7 +288,70 @@ class StepSequencer:
         self.div_idx = (self.div_idx + delta) % len(DIVISIONS)
 
     def step_gate(self, delta):
-        self.gate_pct = max(15, min(95, self.gate_pct + delta * 10))
+        self.gate_pct = max(15, min(95, self.gate_pct + delta * 5))
+
+    def step_velocity(self, delta):
+        self.velocity = max(16, min(127, self.velocity + delta))
+
+    def handle_knob(self, ch, delta, now=None):
+        """Direct endless-knob control for Sequencer screen (knobs 0..5).
+
+        Returns True if knob `ch` is owned by the sequencer (consumed), False
+        if it should fall through to the live synth engine (knobs 6..15 remain
+        live so you can tweak cutoff/res/ADSR/FX while programming!).
+          K1 (0): BPM       (40..240, ~120 BPM/turn)
+          K2 (1): Length    (1..16,   ~18 steps/turn)
+          K3 (2): Division  (1/16, 1/8, 1/8T, 1/4, ~8 steps/turn)
+          K4 (3): Gate      (15..95%, ~100%/turn in 5% steps)
+          K5 (4): Cursor    (scrubs steps 0..length-1, ~16 steps/turn)
+          K6 (5): Velocity  (16..127, ~112/turn in steps of 4)
+        """
+        if ch < 0 or ch > 5:
+            return False
+        if now is None:
+            now = time.ticks_ms()
+        acc = self._knob_acc[ch] + delta
+        if ch == 0:
+            step_sz = 1.0 / 120.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                self.step_bpm(n)
+        elif ch == 1:
+            step_sz = 1.0 / 18.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                self.step_length(n)
+        elif ch == 2:
+            step_sz = 1.0 / 8.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                self.step_div(1 if n > 0 else -1)
+        elif ch == 3:
+            step_sz = 1.0 / 20.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                self.step_gate(n)
+        elif ch == 4:
+            step_sz = 1.0 / 16.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                self.cursor = (self.cursor + n) % self.length
+                self.focus_row = 1 if self.cursor < 8 else 2
+        elif ch == 5:
+            step_sz = 1.0 / 28.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                self.step_velocity(n * 4)
+        self._knob_acc[ch] = acc
+        self._last_knob = ch
+        self._last_knob_until = time.ticks_add(now, 700)
+        return True
 
     def move_joy(self, dx, dy):
         """Handle discrete joystick steps (-1/0/+1). Returns True if UI changed."""
@@ -319,31 +390,42 @@ class StepSequencer:
 
     # --- LED integration -----------------------------------------------------
 
-    def led_overlay(self, ui_open):
+    def led_overlay(self, ui_open, now=None):
         """Return a 16-element LED overlay list, or None if LEDs shouldn't change.
 
         - When the sequencer screen is open (`ui_open=True`), all 16 pot LEDs
-          mirror the 16 sequencer steps directly in color (green playhead,
-          gold cursor, cyan active steps, dim empty steps, off past length).
+          show the 16 sequencer steps (green playhead, gold cursor, cyan active
+          steps, dim empty steps, off past length). Knobs 0..5 are owned by the
+          sequencer menu (BPM/Len/Div/Gate/Cursor/Vel) and show magenta/purple
+          on empty steps or when actively turned, while preserving playhead
+          green and cursor gold so the 16-LED chaser stays readable.
         - When the sequencer screen is closed but playback is running in the
           background, only the active playhead LED lights vivid green while
           the other 15 LEDs stay `None` (showing live synth knob brightness!).
         - When stopped and closed, returns `None` (zero impact on pot LEDs).
         """
         if ui_open:
+            if now is None:
+                now = time.ticks_ms()
             buf = self._led_buf_ui
             ps = self.play_step if self.playing else -1
             cur = self.cursor
             ln = self.length
             steps = self.steps
+            turn_k = self._last_knob if (self._last_knob >= 0
+                and time.ticks_diff(self._last_knob_until, now) > 0) else -1
             for i in range(MAX_STEPS):
                 has = bool(steps[i])
-                if i == ps and i == cur:
+                if i == turn_k:
+                    buf[i] = _COL_KNOB_ACT
+                elif i == ps and i == cur:
                     buf[i] = _COL_PLAY_CUR
                 elif i == ps:
                     buf[i] = _COL_PLAY_ON if has else _COL_PLAY_EMPTY
                 elif i == cur:
                     buf[i] = _COL_CUR_ON if has else _COL_CUR_EMPTY
+                elif i < 6 and not has:
+                    buf[i] = _COL_KNOB_NAV if i == 4 else _COL_KNOB_PARAM
                 elif i >= ln:
                     buf[i] = _COL_OFF
                 elif has:
@@ -362,7 +444,6 @@ class StepSequencer:
             return buf
 
         return None
-
     # --- OLED UI (128x64) ----------------------------------------------------
 
     def draw_ui(self, disp):
@@ -384,17 +465,20 @@ class StepSequencer:
         rw = disp.str_width(display.FONT_5X7, hdr_r)
         disp.draw_str(display.FONT_5X7, 126 - rw, 8, hdr_r, 0)
 
-        # 2. Transport parameter strip (y=11..21)
+        # 2. Transport parameter strip mapped 1:1 to Custom knobs K1..K4
+        now = time.ticks_ms()
+        active_k = self._last_knob if (self._last_knob >= 0
+            and time.ticks_diff(self._last_knob_until, now) > 0) else -1
         items = (
-            "%d" % self.bpm,
-            "L%d" % self.length,
-            self.div_label(),
-            "G%d" % self.gate_pct,
+            "1:%d" % self.bpm,
+            "2:L%d" % self.length,
+            "3:%s" % self.div_label(),
+            "4:G%d" % self.gate_pct,
         )
-        col_x = (2, 34, 65, 97)
-        col_w = (30, 29, 30, 29)
+        col_x = (1, 33, 65, 97)
+        col_w = (30, 30, 30, 30)
         for ci in range(4):
-            sel = (self.focus_row == 0 and self.bar_col == ci)
+            sel = (self.focus_row == 0 and self.bar_col == ci) or (active_k == ci)
             cx = col_x[ci]
             cw = col_w[ci]
             txt = items[ci]
@@ -406,8 +490,6 @@ class StepSequencer:
             else:
                 disp.rect(cx, 12, cw, 9, 1)
                 disp.draw_str(display.FONT_4X6, tx, 19, txt, 1)
-
-        # 3. 2x8 step grid (16 steps matching the 16 LEDs)
         cell_w = 14
         cell_h = 13
         gap_x = 1
@@ -455,17 +537,19 @@ class StepSequencer:
 
         # 4. Footer: selected step summary or contextual hint
         disp.hline(0, 54, 128, 1)
-        notes = self.steps[self.cursor]
-        if notes:
-            n_str = " ".join(note_name(n) for n in notes[:4])
-            if len(notes) > 4:
-                n_str += "+"
+        if active_k == 5:
+            prefix = "6:%s %d" % (t("velocity"), self.velocity)
         else:
-            n_str = t("seq_rest")
-        prefix = "%02d:%s" % (self.cursor + 1, n_str)
+            notes = self.steps[self.cursor]
+            if notes:
+                n_str = " ".join(note_name(n) for n in notes[:4])
+                if len(notes) > 4:
+                    n_str += "+"
+            else:
+                n_str = t("seq_rest")
+            prefix = "%02d:%s" % (self.cursor + 1, n_str)
         disp.draw_str(display.FONT_4X6, 2, 62,
                       disp.fit_text(display.FONT_4X6, prefix, 92), 1)
-        # Right-aligned hint: key action
-        hint = t("seq_clear_hint") if self.focus_row in (1, 2) else "+/-"
+        hint = t("seq_clear_hint") if self.focus_row in (1, 2) else "V%d" % self.velocity
         hw = disp.str_width(display.FONT_4X6, hint)
         disp.draw_str(display.FONT_4X6, 126 - hw, 62, hint, 1)

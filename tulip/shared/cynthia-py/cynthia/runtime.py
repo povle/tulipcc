@@ -338,6 +338,253 @@ _LED_SCRATCH = [0.0] * 16
 _stepseq = stepseq.StepSequencer()
 _seq_active = False
 
+# --- Menu-diving direct knob control & LED indicators -----------------------
+# Whenever a menu screen is open, specific endless knobs act directly on that
+# menu's parameters/navigation instead of tweaking synth parameters underneath,
+# and their LEDs light in distinctive magenta/violet so you can tell at a glance
+# which knobs are controlling the menu vs. the live synth (white).
+_MENU_LED_PARAM = (220, 0, 255)    # magenta: edits visible menu parameter row
+_MENU_LED_NAV   = (120, 60, 255)   # violet : scrolls list / switches tab
+_MENU_LED_ACT   = (255, 110, 255)  # bright pink-magenta flash when turning
+_MENU_LED_BUF   = [None] * 16
+_menu_knob_acc  = [0.0] * 16
+_menu_knob_last = -1
+_menu_knob_until = 0
+_last_bind_suppress = 0
+
+
+def _menu_knob_reset():
+    """Zero menu-knob accumulators when entering/leaving a menu screen."""
+    global _menu_knob_last, _menu_knob_until
+    for i in range(16):
+        _menu_knob_acc[i] = 0.0
+    _menu_knob_last = -1
+    _menu_knob_until = 0
+
+
+def _menu_knob_mask():
+    """Bitmask of physical knobs (0..15) currently claimed by the open menu."""
+    if _seq_active:
+        return 0x003F  # K1..K6: BPM, Len, Div, Gate, Cursor, Velocity
+    if _local_active:
+        rows = _local_rows()
+        m = 0x8000     # K16 (idx 15): scroll list
+        for i in range(5):
+            ri = _local_scroll + i
+            if ri < len(rows) and (rows[ri][1] == "eng" or rows[ri][0] == "patch"):
+                m |= (1 << i)
+        return m
+    if _settings_active:
+        rows = _settings_rows()
+        m = 0x8000     # K16 (idx 15): scroll list
+        for i in range(5):
+            ri = _settings_scroll + i
+            if ri < len(rows) and rows[ri][1] in ("int", "choice", "toggle"):
+                m |= (1 << i)
+        return m
+    if _patch_list_active:
+        return 0x0003  # K1: scroll list, K2: Factory/User tab
+    if _menu_active:
+        return 0x0001  # K1: scroll instrument grid/list
+    if _pots_active and _pots_edit:
+        return 0x0003  # K1: select pot, K2: select target param
+    if _pots_debug:
+        return 0x0003  # K1: select pot, K2: scan rate
+    return 0
+
+
+def _sync_bind_suppress():
+    """Suppress C direct audio-block pot binds for any knobs owned by a menu."""
+    global _last_bind_suppress
+    mask = _menu_knob_mask()
+    if mask != _last_bind_suppress:
+        _last_bind_suppress = mask
+        if hasattr(tulip, "cynthia_pots_set_bind_suppress"):
+            try:
+                tulip.cynthia_pots_set_bind_suppress(mask)
+            except Exception:
+                pass
+
+
+def _menu_led_overlay(now):
+    """Compute 16-entry RGB LED overlay for the active screen (or None)."""
+    if _seq_active:
+        return _stepseq.led_overlay(True, now)
+    mask = _menu_knob_mask()
+    seq_bg = _stepseq.led_overlay(False, now)
+    if not mask:
+        return seq_bg
+    act_k = _menu_knob_last if (_menu_knob_last >= 0
+        and time.ticks_diff(_menu_knob_until, now) > 0) else -1
+    nav_mask = 0
+    if _local_active or _settings_active:
+        nav_mask = 0x8000
+    elif _patch_list_active or _menu_active:
+        nav_mask = 0x0003
+    elif (_pots_active and _pots_edit) or _pots_debug:
+        nav_mask = 0x0001
+    buf = _MENU_LED_BUF
+    for i in range(16):
+        if seq_bg is not None and seq_bg[i] is not None:
+            buf[i] = seq_bg[i]
+        elif mask & (1 << i):
+            if i == act_k:
+                buf[i] = _MENU_LED_ACT
+            elif nav_mask & (1 << i):
+                buf[i] = _MENU_LED_NAV
+            else:
+                buf[i] = _MENU_LED_PARAM
+        else:
+            buf[i] = None
+    return buf
+
+
+def _handle_menu_knob(ch, d, now):
+    """Route endless-knob delta `d` to the open menu if it owns knob `ch`.
+
+    Returns True if consumed by the menu, False to pass through to the synth.
+    """
+    global _menu_knob_last, _menu_knob_until
+    global _local_row, _settings_row, _patch_list_cursor, _patch_list_user
+    global _pots_sel, _pot_dbg_sel, _pot_dbg_rate
+
+    if _seq_active:
+        if _stepseq.handle_knob(ch, d, now):
+            mark_dirty()
+            return True
+        return False
+
+    mask = _menu_knob_mask()
+    if not (mask & (1 << ch)):
+        return False
+
+    acc = _menu_knob_acc[ch] + d
+    consumed = True
+    changed = False
+
+    if _local_active:
+        rows = _local_rows()
+        if ch == 15:
+            step_sz = 1.0 / 14.0
+            n = int(acc / step_sz)
+            if n and rows:
+                acc -= n * step_sz
+                nr = max(0, min(len(rows) - 1, _local_row + n))
+                if nr != _local_row:
+                    _local_row = nr
+                    changed = True
+        elif 0 <= ch < 5:
+            ri = _local_scroll + ch
+            if ri < len(rows):
+                step_sz = 1.0 / 18.0
+                n = int(acc / step_sz)
+                if n:
+                    acc -= n * step_sz
+                    _local_row = ri
+                    step_dir = 1 if n > 0 else -1
+                    for _ in range(min(abs(n), 8)):
+                        if _local_step_row(ri, step_dir):
+                            changed = True
+    elif _settings_active:
+        rows = _settings_rows()
+        if ch == 15:
+            step_sz = 1.0 / 14.0
+            n = int(acc / step_sz)
+            if n and rows:
+                acc -= n * step_sz
+                nr = max(0, min(len(rows) - 1, _settings_row + n))
+                if nr != _settings_row:
+                    _settings_row = nr
+                    changed = True
+        elif 0 <= ch < 5:
+            ri = _settings_scroll + ch
+            if ri < len(rows):
+                key, kind, _lk = rows[ri]
+                step_sz = (1.0 / 40.0) if key == "velocity" else (
+                    (1.0 / 16.0) if kind == "int" else (1.0 / 8.0))
+                n = int(acc / step_sz)
+                if n:
+                    acc -= n * step_sz
+                    _settings_row = ri
+                    if kind == "int":
+                        _settings_step(key, kind, n)
+                    else:
+                        _settings_step(key, kind, 1 if n > 0 else -1)
+                    changed = True
+    elif _patch_list_active:
+        if ch == 0:
+            step_sz = 1.0 / 24.0
+            n = int(acc / step_sz)
+            if n and _patch_list_items:
+                acc -= n * step_sz
+                nc = max(0, min(len(_patch_list_items) - 1, _patch_list_cursor + n))
+                if nc != _patch_list_cursor:
+                    _patch_list_cursor = nc
+                    changed = True
+        elif ch == 1:
+            step_sz = 1.0 / 6.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                _patch_list_user = not _patch_list_user
+                _patch_list_cursor = 0
+                _rebuild_patch_list()
+                changed = True
+    elif _menu_active:
+        if ch == 0:
+            step_sz = 1.0 / 12.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                if _menu_move(1 if n > 0 else -1):
+                    changed = True
+    elif _pots_active and _pots_edit:
+        if ch == 0:
+            step_sz = 1.0 / 16.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                ns = max(0, min(15, _pots_sel + n))
+                if ns != _pots_sel:
+                    _pots_sel = ns
+                    changed = True
+        elif ch == 1:
+            step_sz = 1.0 / 16.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                _knob_map[_pots_sel] = (_knob_map[_pots_sel] + n) % 16
+                changed = True
+    elif _pots_debug:
+        if ch == 0:
+            step_sz = 1.0 / 16.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                ns = max(0, min(15, _pot_dbg_sel + n))
+                if ns != _pot_dbg_sel:
+                    _pot_dbg_sel = ns
+                    _sync_pot_dbg_rate()
+                    changed = True
+        elif ch == 1:
+            step_sz = 1.0 / 10.0
+            n = int(acc / step_sz)
+            if n:
+                acc -= n * step_sz
+                _pot_dbg_rate = (_pot_dbg_rate + (1 if n > 0 else -1)) % len(_POT_DBG_RATES)
+                _sync_pot_dbg_rate()
+                changed = True
+    else:
+        consumed = False
+
+    if consumed:
+        _menu_knob_acc[ch] = acc
+        _menu_knob_last = ch
+        _menu_knob_until = time.ticks_add(now, 500)
+        if changed:
+            mark_dirty()
+    return consumed
+
 
 def _push_led_levels():
     """Tell the pot board's LEDs what each parameter is worth now.
@@ -348,11 +595,12 @@ def _push_led_levels():
     screen - the same trap as the header readout.
 
     Called every poll, and it adds the rotation still sitting inside the knob's
-    deadband. The parameter keeps its 7 degree hysteresis (that is what stops
-    noise accumulating into drift), but the strip does not have to: showing the
+    deadband. The parameter keeps its hysteresis (that is what stops noise
+    accumulating into drift), but the strip does not have to: showing the
     sub-deadband rotation lets it follow the hand smoothly, at the poll rate,
     between the steps the parameter actually takes.
     """
+    _sync_bind_suppress()
     drv = _pot_driver()
     if drv is None or not hasattr(drv, "set_led_levels"):
         return
@@ -369,17 +617,21 @@ def _push_led_levels():
         for i in range(n, len(_LED_SCRATCH)):
             _LED_SCRATCH[i] = 0.0
         if hasattr(drv, "set_led_overlay"):
-            drv.set_led_overlay(_stepseq.led_overlay(_seq_active))
+            drv.set_led_overlay(_menu_led_overlay(time.ticks_ms()))
         drv.set_led_levels(_LED_SCRATCH)
     except Exception:
         pass
 
 def _apply_knob_deltas(now):
-    """Relative mode: move each parameter by the rotation just reported."""
+    """Relative mode: route menu-owned knobs to active menu, rest to engine."""
     global _last_knob_ch, _last_knob_time, _last_knob_src
     drv = None
     for ch, d in surface.knob_deltas():
         if ch < 0 or ch >= 16:
+            continue
+        if _handle_menu_knob(ch, d, now):
+            continue
+        if _engine is None or not hasattr(_engine, "update_pot"):
             continue
         if _active_pots is not None and ch not in _active_pots:
             continue
@@ -413,7 +665,6 @@ def _apply_knob_deltas(now):
         _last_knob_src = ch
         _last_knob_time = now
         mark_dirty()
-
 def _arm_pot_pickup():
     """Re-arm pickup: current pot positions become the do-not-touch baseline."""
     global _pot_armed, _pot_base, _pot_count
@@ -1300,33 +1551,33 @@ def _poll_body(tick):
     if _PROFILE:
         _prof_add("input", t0)
 
-    # Route pot movement to the engine (§9.2 -> instrument params).
-    if _engine is not None and hasattr(_engine, "update_pot"):
-        if _rel_pots:
-            _apply_knob_deltas(now)
-        else:
-            for ch, v in surface.knob_changes():
-                if _active_pots is not None and ch not in _active_pots:
+    # Route pot movement: in relative mode, _apply_knob_deltas runs even if no
+    # instrument engine is loaded so menu knobs work from Browser / Settings too.
+    if _rel_pots:
+        _apply_knob_deltas(now)
+    elif _engine is not None and hasattr(_engine, "update_pot"):
+        for ch, v in surface.knob_changes():
+            if _active_pots is not None and ch not in _active_pots:
+                continue
+            # Pickup: a freshly loaded patch owns its parameters until the
+            # player actually moves this control.
+            if ch < len(_pot_armed) and not _pot_armed[ch]:
+                d = v - _pot_base[ch]
+                if d < 0:
+                    d = -d
+                if d < PICKUP_EPS:
                     continue
-                # Pickup: a freshly loaded patch owns its parameters until the
-                # player actually moves this control.
-                if ch < len(_pot_armed) and not _pot_armed[ch]:
-                    d = v - _pot_base[ch]
-                    if d < 0:
-                        d = -d
-                    if d < PICKUP_EPS:
-                        continue
-                    _pot_armed[ch] = True
-                # Physical pot -> engine parameter channel. Identity unless the
-                # player reassigned it in the instrument's local settings.
-                target = _knob_map[ch] if ch < len(_knob_map) else ch
-                _engine.update_pot(target, v)
-                # Record the MAPPED channel so the overlay names the parameter
-                # that actually changed.
-                _last_knob_ch = target
-                _last_knob_src = ch
-                _last_knob_time = now
-                mark_dirty()
+                _pot_armed[ch] = True
+            # Physical pot -> engine parameter channel. Identity unless the
+            # player reassigned it in the instrument's local settings.
+            target = _knob_map[ch] if ch < len(_knob_map) else ch
+            _engine.update_pot(target, v)
+            # Record the MAPPED channel so the overlay names the parameter
+            # that actually changed.
+            _last_knob_ch = target
+            _last_knob_src = ch
+            _last_knob_time = now
+            mark_dirty()
 
     # Forward MIDI that the C input task injected directly (the 28 keys).
     # Those bypass cynthia.midi.inject(), so the BLE forwarder never sees them
@@ -1530,7 +1781,8 @@ def _joy_reset():
     """Forget latched directions and require a neutral stick before stepping."""
     _joy_dir[0] = _joy_dir[1] = 0
     _joy_armed[0] = _joy_armed[1] = False
-
+    _menu_knob_reset()
+    _sync_bind_suppress()
 
 def _handle_joystick_menu(jx, jy):
     """Step the grid cursor: up/down = row, left/right = slot (pages included)."""
@@ -2085,21 +2337,22 @@ def _draw_settings_ui(disp):
         y = start_y + i * line_h
         sel = (ri == _settings_row)
 
+        is_edit = kind in ("int", "choice", "toggle")
+        k_pfx = "%d:" % (i + 1) if is_edit else ""
         if kind in ("back", "action"):
             val = ">" if kind == "action" else ""
             lbl_max = row_w - (12 if val else 6)
         else:
             raw_val = settings_value_text(key, _settings.get(key))
-            val = disp.fit_text(display.FONT_5X7, raw_val, 52)
-            if sel and kind in ("int", "choice", "toggle"):
-                # Subtle step chevrons around active editable value if they fit
+            val = disp.fit_text(display.FONT_5X7, raw_val, 50)
+            if sel and is_edit:
                 cand = "<" + val + ">"
-                if disp.str_width(display.FONT_5X7, cand) <= 58:
+                if disp.str_width(display.FONT_5X7, cand) <= 56:
                     val = cand
             vw_r = disp.str_width(display.FONT_5X7, val)
-            lbl_max = max(48, row_w - vw_r - 8)
+            lbl_max = max(44, row_w - vw_r - 8)
 
-        label = disp.fit_text(display.FONT_5X7, _settings_label(label_key), lbl_max)
+        label = disp.fit_text(display.FONT_5X7, k_pfx + _settings_label(label_key), lbl_max)
         vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val) if val else (row_w - 2)
 
         if sel:
@@ -2111,7 +2364,6 @@ def _draw_settings_ui(disp):
             disp.draw_str(display.FONT_5X7, 2, y, label, 1)
             if val:
                 disp.draw_str(display.FONT_5X7, vx, y, val, 1)
-
     if total > visible:
         track_y, track_h = 12, 50
         disp.rect(126, track_y, 2, track_h, 1)
@@ -3646,15 +3898,15 @@ def _draw_local_ui(disp):
         y = start_y + i * line_h
         sel = (ri == _local_row)
         if kind == "eng":
-            raw_lbl = str(label_or_key)
+            raw_lbl = "%d:%s" % (i + 1, str(label_or_key))
             raw_val = str(eng_val) if eng_val is not None else ""
-            val = disp.fit_text(display.FONT_5X7, raw_val, 52) if raw_val else ""
+            val = disp.fit_text(display.FONT_5X7, raw_val, 50) if raw_val else ""
             if sel and val:
                 cand = "<" + val + ">"
-                if disp.str_width(display.FONT_5X7, cand) <= 58:
+                if disp.str_width(display.FONT_5X7, cand) <= 56:
                     val = cand
             vw = disp.str_width(display.FONT_5X7, val) if val else 0
-            label = disp.fit_text(display.FONT_5X7, raw_lbl, max(48, row_w - vw - 8))
+            label = disp.fit_text(display.FONT_5X7, raw_lbl, max(46, row_w - vw - 8))
         else:
             raw_lbl = t(label_or_key)
             if key == "seq":
@@ -3662,9 +3914,10 @@ def _draw_local_ui(disp):
                 vw = disp.str_width(display.FONT_5X7, val)
                 label = disp.fit_text(display.FONT_5X7, raw_lbl, max(48, row_w - vw - 8))
             elif key == "patch":
-                val = disp.fit_text(display.FONT_5X7, str(current_patch_name() or "---"), 56)
+                raw_lbl = "%d:%s" % (i + 1, raw_lbl)
+                val = disp.fit_text(display.FONT_5X7, str(current_patch_name() or "---"), 54)
                 vw = disp.str_width(display.FONT_5X7, val)
-                label = disp.fit_text(display.FONT_5X7, raw_lbl, max(44, row_w - vw - 8))
+                label = disp.fit_text(display.FONT_5X7, raw_lbl, max(42, row_w - vw - 8))
             elif key in ("knobs", "save", "global"):
                 val = ">"
                 label = disp.fit_text(display.FONT_5X7, raw_lbl, row_w - 14)
@@ -3682,7 +3935,6 @@ def _draw_local_ui(disp):
             if val:
                 vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val)
                 disp.draw_str(display.FONT_5X7, max(52, vx), y, val, 1)
-
     if total > visible:
         track_y, track_h = 12, 50
         disp.rect(126, track_y, 2, track_h, 1)
@@ -3691,12 +3943,12 @@ def _draw_local_ui(disp):
         off = 0 if denom <= 0 else (_local_scroll * (track_h - thumb_h)) // denom
         disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
 
-def _local_step_current(delta):
-    """Step the currently selected local-settings row by `delta` (-1/+1)."""
+def _local_step_row(row_idx, delta):
+    """Step local-settings row `row_idx` by `delta` (-1/+1)."""
     rows = _local_rows()
-    if not (0 <= _local_row < len(rows)):
+    if not (0 <= row_idx < len(rows)):
         return False
-    key, kind = rows[_local_row][0], rows[_local_row][1]
+    key, kind = rows[row_idx][0], rows[row_idx][1]
     if kind == "eng" and _engine is not None and hasattr(_engine, "local_settings_step"):
         if _engine.local_settings_step(key, delta):
             if _rel_pots:
@@ -3712,6 +3964,11 @@ def _local_step_current(delta):
         _draw_ui(force=True)
         return True
     return False
+
+
+def _local_step_current(delta):
+    """Step the currently selected local-settings row by `delta` (-1/+1)."""
+    return _local_step_row(_local_row, delta)
 
 
 def _local_activate():
