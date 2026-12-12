@@ -421,6 +421,11 @@ class Driver:
         # Per-LED end-stop glow expiry (ticks_ms) and side (+1 = >100% red, -1 = <0% blue).
         self._led_limit_until = [0] * NUM_POTS
         self._led_limit_dir = [0] * NUM_POTS
+        # Optional per-LED (r, g, b) overlay (0..255 pre-scaled or None for normal
+        # parameter-white LED). Used by the 16-step sequencer to colorize steps
+        # and show the moving playhead without breaking normal pot LED mode.
+        self._led_overlay = None
+        self._led_overlay_key = [None] * NUM_POTS
         # Rotation not yet turned into a delta (inside the deadband), in turns.
         self._resid = [0.0] * NUM_POTS
         # Deadband state: narrow bar while a turn is under way, wide bar once
@@ -1982,7 +1987,30 @@ class Driver:
         now = time.ticks_ms()
         changed = False
         max_l = self._led_max
+        ov = self._led_overlay
         for i in range(len(self._leds)):
+            # Sequencer / mode color overlay takes precedence over parameter white.
+            if ov is not None and i < len(ov):
+                oc = ov[i]
+                if oc is not None:
+                    r = int(oc[0] * max_l + 0.5)
+                    g = int(oc[1] * max_l + 0.5)
+                    b = int(oc[2] * max_l + 0.5)
+                    if r > 255:
+                        r = 255
+                    if g > 255:
+                        g = 255
+                    if b > 255:
+                        b = 255
+                    key = 0x1000000 | (r << 16) | (g << 8) | b
+                    if i < NUM_POTS and self._led_byte[i] == key:
+                        continue
+                    rgb = (r, g, b, 0) if self._led_bpp >= 4 else (r, g, b)
+                    self._leds[i] = rgb
+                    if i < NUM_POTS:
+                        self._led_byte[i] = key
+                    changed = True
+                    continue
             # End-stop feedback: red when pushed past 100%, blue when pushed below 0%.
             lim_until = self._led_limit_until[i] if i < NUM_POTS else 0
             if lim_until and _ticks_diff(lim_until, now) > 0:
@@ -2030,6 +2058,16 @@ class Driver:
         if changed:
             self._leds.write()
 
+    def set_led_overlay(self, colors):
+        """Overlay per-LED (r, g, b) tuples (0..255, scaled by led_max) or None.
+
+        Pass `None` to clear the overlay completely and return to parameter white.
+        Individual entries may also be `None` so only specific LEDs (e.g. a
+        running sequencer playhead) override the underlying pot white levels.
+        """
+        self._led_overlay = colors
+        if self._led_mode != "manual":
+            self._update_leds()
     def set_led_levels(self, levels):
         """Set the 0..1 level each LED shows, indexed by pot.
 

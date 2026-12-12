@@ -1,0 +1,471 @@
+# cynthia/stepseq.py
+# 16-step polyphonic step sequencer for CYNTHIA with 16-LED integration.
+#
+# Hardware pairing:
+#   - 16 NeoPixels under the 16 pots map 1:1 to steps 0..15.
+#   - In Sequencer view:
+#       Active playhead step : bright green   (0, 255, 40)
+#       Selected cursor step : amber/gold     (255, 165, 0)  (or cyan-white if playhead)
+#       Programmed step      : cool cyan/blue (0, 110, 255)
+#       Empty step in length : dim warm white (16, 16, 16)
+#       Beyond loop length   : off            (0, 0, 0)
+#   - In Instrument PLAY view (while sequencer runs in background):
+#       Only the active playhead LED overlays green (0, 255, 40), while all
+#       other 15 LEDs continue showing live synth knob parameter levels!
+#
+# Controls inside the Sequencer screen:
+#   - 28-key keyboard      : press a key (or chord!) to record it onto the
+#                            selected step and auto-advance to the next step.
+#                            Release all keys to finish a chord.
+#   - Joystick Left/Right  : move cursor across steps 1..16 (or adjust focused
+#                            transport parameter: BPM / LEN / DIV / GATE).
+#   - Joystick Up/Down     : switch between 16-step grid rows & transport bar.
+#   - Joystick Click (B4)  : Play / Stop transport.
+#   - BTN3 (Next)          : Clear current step (rest) and advance cursor;
+#                            Long-press BTN3 = clear entire pattern.
+#   - BTN2 (Prev)          : Exit sequencer screen (playback keeps running!).
+#   - Oct- / Oct+          : Quick BPM -5 / +5 (or octave shift when playing keys).
+#   - Pots (while on screen): still tweak the live instrument so you can sculpt
+#                            cutoff/resonance while programming a groove!
+
+import time
+from . import midi
+from . import display
+from .i18n import t
+
+MAX_STEPS = 16
+MAX_POLY_PER_STEP = 6
+
+# Clock divisions: (label, steps_per_quarter_note)
+#   1/16 = 4 steps/beat (classic 1-bar 16-step groove)
+#   1/8  = 2 steps/beat (2-bar melody)
+#   1/8T = 3 steps/beat (triplet feel)
+#   1/4  = 1 step/beat  (4-bar chord progression)
+DIVISIONS = (
+    ("1/16", 4.0),
+    ("1/8",  2.0),
+    ("1/8T", 3.0),
+    ("1/4",  1.0),
+)
+
+_NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+# LED RGB colors (0..255, scaled by driver's led_max ceiling)
+_COL_PLAY_ON    = (0, 255, 48)     # playhead on a programmed step: vivid green
+_COL_PLAY_EMPTY = (0, 170, 32)     # playhead on an empty step: softer green
+_COL_PLAY_CUR   = (140, 255, 180)  # playhead == cursor: bright mint
+_COL_CUR_ON     = (255, 170, 0)    # cursor on a programmed step: gold
+_COL_CUR_EMPTY  = (220, 80, 0)     # cursor on an empty step: warm orange
+_COL_STEP_ON    = (0, 105, 255)    # programmed step: deep cyan-blue
+_COL_STEP_EMPTY = (14, 14, 14)     # empty step within length: subtle guide dot
+_COL_OFF        = (0, 0, 0)        # step beyond loop length: off
+
+
+def note_name(n):
+    """MIDI note number (0..127) -> compact string like 'C4', 'F#3'."""
+    if n < 0 or n > 127:
+        return "--"
+    return "%s%d" % (_NOTE_NAMES[n % 12], (n // 12) - 1)
+
+
+class StepSequencer:
+    """16-step polyphonic sequencer with live background play & RGB LEDs."""
+
+    def __init__(self):
+        # Each step holds a sorted list of unique MIDI note numbers (empty = rest).
+        self.steps = [[] for _ in range(MAX_STEPS)]
+        self.length = MAX_STEPS
+        self.bpm = 120
+        self.div_idx = 0       # index into DIVISIONS ("1/16")
+        self.gate_pct = 75     # 10..95% of step duration
+        self.velocity = 100
+
+        # Transport state
+        self.playing = False
+        self.play_step = -1    # currently sounding step index (0..length-1) or -1
+        self._next_step_ms = 0
+        self._gate_off_ms = 0
+        self._sounding = []    # [(ch, note), ...] currently held by sequencer
+
+        # UI navigation state
+        # focus_row: 0 = transport bar (BPM/LEN/DIV/GATE), 1 = steps 0..7, 2 = steps 8..15
+        self.focus_row = 1
+        self.bar_col = 0       # 0=BPM, 1=LEN, 2=DIV, 3=GATE
+        self.cursor = 0        # selected step 0..15
+
+        # Chord step-recording state: keys pressed together before all are released
+        # land on the same step, then the cursor advances automatically.
+        self._rec_held = set()
+        self._rec_step = -1
+
+        # Preallocated 16-entry LED overlay buffers (zero allocation in poll)
+        self._led_buf_ui = [_COL_OFF] * MAX_STEPS
+        self._led_buf_bg = [None] * MAX_STEPS
+
+    # --- Timing helpers ------------------------------------------------------
+
+    def step_ms(self):
+        """Duration of one step in milliseconds."""
+        spq = DIVISIONS[self.div_idx][1]
+        ms = int(round(60000.0 / (self.bpm * spq)))
+        return ms if ms >= 20 else 20
+
+    def div_label(self):
+        return DIVISIONS[self.div_idx][0]
+
+    def has_notes(self):
+        for s in self.steps[:self.length]:
+            if s:
+                return True
+        return False
+
+    # --- Transport -----------------------------------------------------------
+
+    def start(self, now=None):
+        """Start playback from step 0."""
+        if now is None:
+            now = time.ticks_ms()
+        self._release_sounding()
+        self.playing = True
+        self.play_step = -1
+        self._next_step_ms = now
+        self._gate_off_ms = 0
+        self._advance_step(now)
+
+    def stop(self):
+        """Stop playback and cleanly release any sequencer-held notes."""
+        self.playing = False
+        self.play_step = -1
+        self._gate_off_ms = 0
+        self._release_sounding()
+
+    def toggle_play(self, now=None):
+        if self.playing:
+            self.stop()
+        else:
+            self.start(now)
+        return self.playing
+
+    def _release_sounding(self):
+        if not self._sounding:
+            return
+        for ch, note in self._sounding:
+            midi.inject(bytes((0x80 | (ch & 0x0F), note & 0x7F, 0)), dedupe=False)
+        self._sounding.clear()
+
+    def _trigger_step(self, idx, now):
+        self._release_sounding()
+        notes = self.steps[idx]
+        if not notes:
+            self._gate_off_ms = 0
+            return
+        ch = midi.channel() & 0x0F
+        vel = self.velocity & 0x7F
+        for n in notes:
+            n7 = n & 0x7F
+            midi.inject(bytes((0x90 | ch, n7, vel)), dedupe=False)
+            self._sounding.append((ch, n7))
+        dur = (self.step_ms() * self.gate_pct) // 100
+        if dur < 15:
+            dur = 15
+        self._gate_off_ms = time.ticks_add(now, dur)
+
+    def _advance_step(self, now):
+        self.play_step = (self.play_step + 1) % self.length
+        self._trigger_step(self.play_step, now)
+        # Keep phase locked to the grid unless we fell >2 steps behind (e.g. a
+        # slow flash write), in which case re-anchor to `now` so we don't burst.
+        period = self.step_ms()
+        nxt = time.ticks_add(self._next_step_ms, period)
+        if time.ticks_diff(now, nxt) > period:
+            nxt = time.ticks_add(now, period)
+        self._next_step_ms = nxt
+
+    def tick(self, now):
+        """Advance playback & gate note-offs. Returns True if playhead stepped."""
+        if not self.playing:
+            return False
+        stepped = False
+        if self._sounding and self._gate_off_ms \
+                and time.ticks_diff(now, self._gate_off_ms) >= 0:
+            self._release_sounding()
+            self._gate_off_ms = 0
+        if time.ticks_diff(now, self._next_step_ms) >= 0:
+            self._advance_step(now)
+            stepped = True
+        return stepped
+
+    # --- Step editing & keyboard capture -------------------------------------
+
+    def on_midi_key(self, msg):
+        """Feed a live MIDI tuple from the 28-key tap while sequencer UI is open.
+
+        Pressing one key writes that note to `cursor`; pressing multiple keys
+        before releasing them records a chord onto the same step. When the last
+        held key is released, `cursor` advances to the next step automatically.
+        Returns True if the pattern or cursor changed (needs repaint).
+        """
+        if not msg or len(msg) < 2:
+            return False
+        st = msg[0] & 0xF0
+        note = msg[1] & 0x7F
+        vel = msg[2] if len(msg) > 2 else 0
+
+        if st == 0x90 and vel > 0:
+            if not self._rec_held:
+                # Start a fresh step capture at the current cursor.
+                self._rec_step = self.cursor
+                self.steps[self._rec_step] = [note]
+            else:
+                # Chord overdub onto the step started by the first held key.
+                target = self._rec_step if 0 <= self._rec_step < MAX_STEPS else self.cursor
+                cur = self.steps[target]
+                if note not in cur and len(cur) < MAX_POLY_PER_STEP:
+                    cur.append(note)
+                    cur.sort()
+            self._rec_held.add(note)
+            return True
+
+        if st == 0x80 or (st == 0x90 and vel == 0):
+            if note in self._rec_held:
+                self._rec_held.discard(note)
+                if not self._rec_held and self._rec_step >= 0:
+                    # All keys released -> auto-advance cursor for rapid entry.
+                    self.cursor = (self._rec_step + 1) % self.length
+                    self._rec_step = -1
+                    self._sync_focus_to_cursor()
+                    return True
+        return False
+
+    def clear_step(self, advance=True):
+        """Make current step a rest (empty) and optionally advance cursor."""
+        self.steps[self.cursor] = []
+        self._rec_held.clear()
+        self._rec_step = -1
+        if advance:
+            self.cursor = (self.cursor + 1) % self.length
+            self._sync_focus_to_cursor()
+
+    def clear_all(self):
+        """Wipe all 16 steps cleanly."""
+        for i in range(MAX_STEPS):
+            self.steps[i] = []
+        self._rec_held.clear()
+        self._rec_step = -1
+        self.cursor = 0
+        self._sync_focus_to_cursor()
+
+    def reset_rec_state(self):
+        self._rec_held.clear()
+        self._rec_step = -1
+
+    def _sync_focus_to_cursor(self):
+        if self.focus_row in (1, 2):
+            self.focus_row = 1 if self.cursor < 8 else 2
+
+    # --- Parameter & navigation helpers --------------------------------------
+
+    def step_bpm(self, delta):
+        self.bpm = max(40, min(240, self.bpm + delta))
+
+    def step_length(self, delta):
+        self.length = max(1, min(MAX_STEPS, self.length + delta))
+        if self.cursor >= self.length:
+            self.cursor = self.length - 1
+            self._sync_focus_to_cursor()
+        if self.play_step >= self.length:
+            self.play_step = 0
+
+    def step_div(self, delta):
+        self.div_idx = (self.div_idx + delta) % len(DIVISIONS)
+
+    def step_gate(self, delta):
+        self.gate_pct = max(15, min(95, self.gate_pct + delta * 10))
+
+    def move_joy(self, dx, dy):
+        """Handle discrete joystick steps (-1/0/+1). Returns True if UI changed."""
+        changed = False
+        if dy:
+            # dy > 0 = stick UP (focus_row - 1), dy < 0 = stick DOWN (focus_row + 1)
+            new_row = max(0, min(2, self.focus_row - dy))
+            if new_row != self.focus_row:
+                self.focus_row = new_row
+                if new_row == 1 and self.cursor >= 8:
+                    self.cursor -= 8
+                elif new_row == 2 and self.cursor < 8:
+                    self.cursor += 8
+                changed = True
+        if dx:
+            if self.focus_row == 0:
+                self.bar_col = (self.bar_col + dx) % 4
+                changed = True
+            else:
+                row_base = 0 if self.focus_row == 1 else 8
+                col = (self.cursor - row_base + dx) % 8
+                self.cursor = row_base + col
+                changed = True
+        return changed
+
+    def adjust_bar_param(self, delta):
+        """Step the focused transport-bar parameter (when focus_row == 0)."""
+        if self.bar_col == 0:
+            self.step_bpm(delta * 5)
+        elif self.bar_col == 1:
+            self.step_length(delta)
+        elif self.bar_col == 2:
+            self.step_div(delta)
+        elif self.bar_col == 3:
+            self.step_gate(delta)
+
+    # --- LED integration -----------------------------------------------------
+
+    def led_overlay(self, ui_open):
+        """Return a 16-element LED overlay list, or None if LEDs shouldn't change.
+
+        - When the sequencer screen is open (`ui_open=True`), all 16 pot LEDs
+          mirror the 16 sequencer steps directly in color (green playhead,
+          gold cursor, cyan active steps, dim empty steps, off past length).
+        - When the sequencer screen is closed but playback is running in the
+          background, only the active playhead LED lights vivid green while
+          the other 15 LEDs stay `None` (showing live synth knob brightness!).
+        - When stopped and closed, returns `None` (zero impact on pot LEDs).
+        """
+        if ui_open:
+            buf = self._led_buf_ui
+            ps = self.play_step if self.playing else -1
+            cur = self.cursor
+            ln = self.length
+            steps = self.steps
+            for i in range(MAX_STEPS):
+                has = bool(steps[i])
+                if i == ps and i == cur:
+                    buf[i] = _COL_PLAY_CUR
+                elif i == ps:
+                    buf[i] = _COL_PLAY_ON if has else _COL_PLAY_EMPTY
+                elif i == cur:
+                    buf[i] = _COL_CUR_ON if has else _COL_CUR_EMPTY
+                elif i >= ln:
+                    buf[i] = _COL_OFF
+                elif has:
+                    buf[i] = _COL_STEP_ON
+                else:
+                    buf[i] = _COL_STEP_EMPTY
+            return buf
+
+        if self.playing and 0 <= self.play_step < MAX_STEPS:
+            buf = self._led_buf_bg
+            ps = self.play_step
+            has = bool(self.steps[ps])
+            col = _COL_PLAY_ON if has else _COL_PLAY_EMPTY
+            for i in range(MAX_STEPS):
+                buf[i] = col if i == ps else None
+            return buf
+
+        return None
+
+    # --- OLED UI (128x64) ----------------------------------------------------
+
+    def draw_ui(self, disp):
+        """Render the full 128x64 16-step sequencer screen.
+
+        Layout:
+          y=0..9   : Inverted header ("SEQ" + play/stop badge + BPM + length)
+          y=12..21 : Transport param bar: [120] [16st] [1/16] [G75%]
+          y=24..37 : Steps  1..8  (8 cells x 15px, centered at x=4..123)
+          y=39..52 : Steps  9..16 (8 cells x 15px, centered at x=4..123)
+          y=55..63 : Footer showing cursor step notes (e.g. "S01: C4 E4 G4")
+        """
+        # 1. Inverted title bar
+        disp.fill_rect(0, 0, 128, 10, 1)
+        status = ">" if self.playing else "[]"
+        hdr_l = "%s %s" % (status, t("sequencer"))
+        disp.draw_str(display.FONT_5X7, 2, 8, disp.fit_text(display.FONT_5X7, hdr_l, 78), 0)
+        hdr_r = "%d" % self.bpm
+        rw = disp.str_width(display.FONT_5X7, hdr_r)
+        disp.draw_str(display.FONT_5X7, 126 - rw, 8, hdr_r, 0)
+
+        # 2. Transport parameter strip (y=11..21)
+        items = (
+            "%d" % self.bpm,
+            "L%d" % self.length,
+            self.div_label(),
+            "G%d" % self.gate_pct,
+        )
+        col_x = (2, 34, 65, 97)
+        col_w = (30, 29, 30, 29)
+        for ci in range(4):
+            sel = (self.focus_row == 0 and self.bar_col == ci)
+            cx = col_x[ci]
+            cw = col_w[ci]
+            txt = items[ci]
+            tw = disp.str_width(display.FONT_4X6, txt)
+            tx = cx + max(1, (cw - tw) // 2)
+            if sel:
+                disp.fill_rect(cx, 12, cw, 9, 1)
+                disp.draw_str(display.FONT_4X6, tx, 19, txt, 0)
+            else:
+                disp.rect(cx, 12, cw, 9, 1)
+                disp.draw_str(display.FONT_4X6, tx, 19, txt, 1)
+
+        # 3. 2x8 step grid (16 steps matching the 16 LEDs)
+        cell_w = 14
+        cell_h = 13
+        gap_x = 1
+        start_x = 4   # 8*14 + 7*1 = 119px -> centered cleanly on 128px
+        ps = self.play_step if self.playing else -1
+        for i in range(MAX_STEPS):
+            row = 0 if i < 8 else 1
+            col = i & 7
+            x = start_x + col * (cell_w + gap_x)
+            y = 24 + row * (cell_h + 2)
+            in_len = i < self.length
+            has = bool(self.steps[i])
+            is_cur = (self.focus_row in (1, 2) and i == self.cursor)
+            is_play = (i == ps)
+
+            if not in_len:
+                # Out-of-length step: tiny corner dot only
+                disp.pixel(x + cell_w // 2, y + cell_h // 2, 1)
+                if is_cur:
+                    disp.rect(x, y, cell_w, cell_h, 1)
+                continue
+
+            if is_cur:
+                # Solid inverted cell for cursor
+                disp.fill_rect(x, y, cell_w, cell_h, 1)
+                if has:
+                    # Inner filled box in inverted color shows programmed step
+                    disp.fill_rect(x + 3, y + 3, cell_w - 6, cell_h - 6, 0)
+                if is_play:
+                    disp.pixel(x + 1, y + 1, 0)
+                    disp.pixel(x + cell_w - 2, y + 1, 0)
+            else:
+                disp.rect(x, y, cell_w, cell_h, 1)
+                if has:
+                    # Filled inner pad for active note/chord
+                    disp.fill_rect(x + 3, y + 3, cell_w - 6, cell_h - 6, 1)
+                if is_play:
+                    # Bright top+bottom playhead tick marks around the cell
+                    disp.hline(x + 1, y - 1, cell_w - 2, 1)
+                    disp.fill_rect(x + 1, y + 1, cell_w - 2, 2, 1)
+
+            # Beat marker dots under steps 1, 5, 9, 13 (quarter-note anchors)
+            if (col & 3) == 0 and row == 0:
+                disp.pixel(x + cell_w // 2, y - 2, 1)
+
+        # 4. Footer: selected step summary or contextual hint
+        disp.hline(0, 54, 128, 1)
+        notes = self.steps[self.cursor]
+        if notes:
+            n_str = " ".join(note_name(n) for n in notes[:4])
+            if len(notes) > 4:
+                n_str += "+"
+        else:
+            n_str = t("seq_rest")
+        prefix = "%02d:%s" % (self.cursor + 1, n_str)
+        disp.draw_str(display.FONT_4X6, 2, 62,
+                      disp.fit_text(display.FONT_4X6, prefix, 92), 1)
+        # Right-aligned hint: key action
+        hint = t("seq_clear_hint") if self.focus_row in (1, 2) else "+/-"
+        hw = disp.str_width(display.FONT_4X6, hint)
+        disp.draw_str(display.FONT_4X6, 126 - hw, 62, hint, 1)

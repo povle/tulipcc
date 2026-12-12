@@ -28,7 +28,7 @@ import sys
 import time
 import tulip
 
-from . import surface, midi, display, i18n, gestures, ble_midi as _ble_mod
+from . import surface, midi, display, i18n, gestures, ble_midi as _ble_mod, stepseq
 from .i18n import t
 
 # Button indices within spark_main's control-button events (§10.1).
@@ -334,6 +334,9 @@ def _seed_pot_positions():
 
 # Scratch for the LED levels, so pushing them every poll allocates nothing.
 _LED_SCRATCH = [0.0] * 16
+# 16-step polyphonic sequencer (shares the 16 pot LEDs + active MIDI channel).
+_stepseq = stepseq.StepSequencer()
+_seq_active = False
 
 
 def _push_led_levels():
@@ -365,10 +368,11 @@ def _push_led_levels():
             _LED_SCRATCH[i] = v
         for i in range(n, len(_LED_SCRATCH)):
             _LED_SCRATCH[i] = 0.0
+        if hasattr(drv, "set_led_overlay"):
+            drv.set_led_overlay(_stepseq.led_overlay(_seq_active))
         drv.set_led_levels(_LED_SCRATCH)
     except Exception:
         pass
-
 
 def _apply_knob_deltas(now):
     """Relative mode: move each parameter by the rotation just reported."""
@@ -942,6 +946,8 @@ def stop():
     # feed the watchdog, and a legitimately stopped poll must not look like a
     # hung one (that would reboot the board every time the user left PLAY).
     _disarm_watchdog()
+    if _stepseq.playing:
+        _stepseq.stop()
     if _seq is not None:
         _seq.clear()
         _seq = None
@@ -1163,11 +1169,13 @@ def _poll_notices(now):
 
 
 def _drain_midi_tap():
-    """Move C-injected MIDI events to the BLE forwarder. No-op when BLE is off."""
+    """Move C-injected MIDI events to the BLE forwarder and active sequencer."""
     if not hasattr(tulip, "cynthia_midi_tap"):
         return
     _ble = _ble_mod
-    if not _ble.is_connected():
+    ble_on = _ble.is_connected()
+    seq_cap = _seq_active
+    if not ble_on and not seq_cap:
         # Still drain, otherwise the ring fills and new events are dropped
         # while disconnected; nothing to forward to though.
         while tulip.cynthia_midi_tap() is not None:
@@ -1175,9 +1183,11 @@ def _drain_midi_tap():
         return
     msg = tulip.cynthia_midi_tap()
     while msg is not None:
-        _ble.forward(msg)
+        if ble_on:
+            _ble.forward(msg)
+        if seq_cap and _stepseq.on_midi_key(msg):
+            mark_dirty()
         msg = tulip.cynthia_midi_tap()
-
 
 def _poll(tick):
     """One UI poll. MUST NOT raise: a scheduled callback that throws is swallowed
@@ -1323,6 +1333,9 @@ def _poll_body(tick):
     # and the host received joystick/pot traffic but no notes at all.
     _drain_midi_tap()
 
+    # Advance 16-step sequencer clock & gate note-offs (~57Hz poll).
+    if _stepseq.tick(now) and _seq_active:
+        mark_dirty()
 
     # Show the knob positions on the pot-board LEDs, once per poll: every poll
     # is ~57Hz, which is the strip's practical frame rate, and the driver only
@@ -1337,7 +1350,7 @@ def _poll_body(tick):
     joy = surface.joystick()
     ui_open = (_menu_active or _settings_active or _save_menu_active
                or _patch_list_active or _pots_active or _local_active
-               or _pots_debug)
+               or _pots_debug or _seq_active)
     if joy is not None:
         jx, jy, j_btn = joy
         if not ui_open:
@@ -1366,6 +1379,9 @@ def _poll_body(tick):
     elif _pots_debug:
         if joy is not None:
             _handle_joystick_pot_debug(jx, jy)
+    elif _seq_active:
+        if joy is not None:
+            _handle_joystick_seq(jx, jy)
 
     # Hold gestures (chords and axis holds). Single-button holds arrive as
     # long_press events from the C input task; these cover what an event
@@ -1629,6 +1645,37 @@ def _handle_event(ev):
                 _local_step_current(-1)
             elif kind == "short_press" and idx == BTN_OCTAVE_UP:
                 _local_step_current(1)
+            return
+        if _seq_active:
+            if kind == "short_press" and idx == 4:
+                _stepseq.toggle_play(time.ticks_ms())
+                _push_led_levels()
+                _draw_ui(force=True)
+            elif kind == "long_press" and idx == 4:
+                close_sequencer()
+            elif kind == "short_press" and idx == BTN_PATCH_PREV:
+                close_sequencer()
+            elif kind == "short_press" and idx == BTN_PATCH_NEXT:
+                _stepseq.clear_step(advance=True)
+                _push_led_levels()
+                _draw_ui(force=True)
+            elif kind == "long_press" and idx == BTN_PATCH_NEXT:
+                _stepseq.clear_all()
+                toast(t("seq_cleared"), 700)
+                _push_led_levels()
+                _draw_ui(force=True)
+            elif kind in ("short_press", "long_press") and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
+                if _gesture_active("calibrate"):
+                    return
+                delta = -1 if idx == BTN_OCTAVE_DOWN else 1
+                if _stepseq.focus_row == 0:
+                    _stepseq.adjust_bar_param(delta)
+                    _push_led_levels()
+                    _draw_ui(force=True)
+                else:
+                    before = midi.octave_shift()
+                    now_oct = midi.octave_shift(before + delta)
+                    _octave_feedback(before, now_oct)
             return
         # unused), so a hold was silently doing NOTHING — which reads as "the
         # button randomly doesn't work" whenever a press ran a little past the
@@ -3127,6 +3174,12 @@ def _draw_ui(force=False):
         _draw_pot_debug(disp)
         disp.show()
         return
+    if _seq_active:
+        _stepseq.draw_ui(disp)
+        if _toast_active():
+            _draw_toast(disp)
+        disp.show()
+        return
     if _local_active:
         _draw_local_ui(disp)
         disp.show()
@@ -3484,6 +3537,7 @@ def _local_rows():
                 rows.append((k, "eng", lbl, val))
         except Exception:
             pass
+    rows.append(("seq", "action", "sequencer", None))
     rows.append(("patch", "patch", "patch", None))
     rows.append(("knobs", "action", "knob_map", None))
     if _engine is not None and hasattr(_engine, "save_patch_state"):
@@ -3603,7 +3657,11 @@ def _draw_local_ui(disp):
             label = disp.fit_text(display.FONT_5X7, raw_lbl, max(48, row_w - vw - 8))
         else:
             raw_lbl = t(label_or_key)
-            if key == "patch":
+            if key == "seq":
+                val = (">%d" % _stepseq.bpm) if _stepseq.playing else ">"
+                vw = disp.str_width(display.FONT_5X7, val)
+                label = disp.fit_text(display.FONT_5X7, raw_lbl, max(48, row_w - vw - 8))
+            elif key == "patch":
                 val = disp.fit_text(display.FONT_5X7, str(current_patch_name() or "---"), 56)
                 vw = disp.str_width(display.FONT_5X7, val)
                 label = disp.fit_text(display.FONT_5X7, raw_lbl, max(44, row_w - vw - 8))
@@ -3664,6 +3722,9 @@ def _local_activate():
     key, kind = rows[_local_row][0], rows[_local_row][1]
     if kind == "eng":
         _local_step_current(1)
+    elif key == "seq":
+        close_local_settings()
+        open_sequencer()
     elif key == "patch":
         close_local_settings()
         _toggle_patch_list()
@@ -3681,7 +3742,6 @@ def _local_activate():
     elif key == "global":
         close_local_settings()
         open_settings()
-
 
 def _handle_joystick_local(jx, jy):
     global _local_row
@@ -3709,6 +3769,42 @@ def _handle_joystick_local(jx, jy):
         _draw_ui(force=True)
 
 
+# --- 16-step sequencer screen ------------------------------------------------
+def open_sequencer():
+    global _seq_active
+    _seq_active = True
+    _stepseq.reset_rec_state()
+    _joy_reset()
+    _push_led_levels()
+    _draw_ui(force=True)
+
+
+def close_sequencer():
+    global _seq_active
+    _seq_active = False
+    _stepseq.reset_rec_state()
+    _joy_reset()
+    _push_led_levels()
+    _draw_ui(force=True)
+
+
+def is_sequencer_active():
+    return _seq_active
+
+
+def sequencer():
+    """Return the active StepSequencer instance (for REPL control/inspection)."""
+    return _stepseq
+
+
+def _handle_joystick_seq(jx, jy):
+    now = time.ticks_ms()
+    dx = _joy_axis(0, jx, now)
+    dy = _joy_axis(1, jy, now)
+    if _stepseq.move_joy(dx, dy):
+        _push_led_levels()
+        _draw_ui(force=True)
+
 # --- Gestures --------------------------------------------------------------
 # Everything that is "hold X for a while": chords and axis conditions. Single
 # button holds are already turned into long_press events by the C input task
@@ -3717,7 +3813,7 @@ def _handle_joystick_local(jx, jy):
 def _ui_free():
     return not (_menu_active or _settings_active or _save_menu_active
                 or _patch_list_active or _pots_active or _local_active
-                or _pots_debug or _STOP_POLL or not _running)
+                or _pots_debug or _seq_active or _STOP_POLL or not _running)
 
 
 def _both_octave_held():

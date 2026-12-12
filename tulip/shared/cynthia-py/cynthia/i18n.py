@@ -104,6 +104,10 @@ _EN = {
     "cal_save_failed": "Save failed",
     "cancel_prompt": "cancel",
     "loading_prompt": "Loading",
+    "sequencer": "SEQUENCER",
+    "seq_rest": "rest",
+    "seq_clear_hint": "NEXT:clr",
+    "seq_cleared": "CLEARED",
 }
 
 _RU = {
@@ -182,6 +186,10 @@ _RU = {
     "cal_save_failed": "Ошибка записи",
     "cancel_prompt": "отмена",
     "loading_prompt": "Загрузка",
+    "sequencer": "СЕКВЕНСОР",
+    "seq_rest": "пауза",
+    "seq_clear_hint": "ДАЛ:очист",
+    "seq_cleared": "ОЧИЩЕНО",
 }
 
 _TABLES = {"en": _EN, "ru": _RU}
