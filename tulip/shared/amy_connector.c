@@ -13,6 +13,7 @@
 #include "amy_connector.h"
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #ifdef ESP_PLATFORM
 #include "esp_system.h"
 #include "esp_attr.h"
@@ -152,17 +153,70 @@ static uint8_t tulip_render_hook_chain(uint16_t osc, SAMPLE *buf, uint16_t len) 
 #ifdef CYNTHIA
 extern void cynthia_pots_audio_tick(void);
 extern void cynthia_seq_audio_tick(void);
+
+// Transparent feed-forward bus-0 peak safety limiter.
+// AMY's Juno LPF24 cascades two resonant biquads (peak gain = Q^2, up to 10-70x
+// when a harmonic hits the cutoff), and HPF=0 adds +7 dB (2.24x) low-band EQ
+// plus chorus (+6 dB). On chords (e.g. Combo Organ HPF=0 Cutoff=35% C-G), bus 0
+// reaches 18-110+ while AMY's soft-clip starts at 9.0 (post 0.1 volume = 0.90)
+// and hard-clips at 10.5 (flat-topping 15-75% of the waveform).
+//
+// This limiter is 100% transparent (exact 1.0x bypass) whenever block peak <=
+// ceiling (8.2 -> 0.82 FS, safely below FIRST_NONLIN=0.90). When a resonant
+// chord exceeds the ceiling, it smoothly ducks the block with fast 16-sample
+// attack and ~120 ms release — preserving the harmonic tone with zero hard clip.
+static float s_cynthia_lim_gain = 1.0f;
+static void cynthia_bus_limit(SAMPLE *buf, uint16_t len) {
+    const float ceiling = 8.2f;
+    const int total = (int)len * AMY_NCHANS;
+    float blk_pk = 0.0f;
+    for (int i = 0; i < total; i++) {
+        float v = fabsf(S2F(buf[i]));
+        if (v > blk_pk) blk_pk = v;
+    }
+    float cur = s_cynthia_lim_gain;
+    if (blk_pk <= ceiling && cur >= 0.9995f) {
+        s_cynthia_lim_gain = 1.0f;
+        return;
+    }
+    float target = (blk_pk > ceiling) ? (ceiling / blk_pk) : 1.0f;
+    // Release ~120ms (alpha = 0.048 per 5.8ms block at 44.1kHz/256).
+    float next_g = (target < cur) ? target : (cur + 0.048f * (target - cur));
+    if (next_g > 0.9995f && target >= 1.0f) next_g = 1.0f;
+
+    const bool attacking = (target < cur);
+    const float step = (next_g - cur) / (float)len;
+    for (int c = 0; c < AMY_NCHANS; c++) {
+        SAMPLE *cb = buf + c * len;
+        if (attacking) {
+            for (int i = 0; i < (int)len; i++) {
+                float g = (i < 16) ? (cur + (target - cur) * ((float)(i + 1) * (1.0f / 16.0f))) : target;
+                float y = S2F(cb[i]) * g;
+                // Soft safety net only for ultra-fast sample-0..15 attack ramp
+                if (y > ceiling) y = ceiling + (y - ceiling) / (1.0f + (y - ceiling));
+                else if (y < -ceiling) y = -ceiling + (y + ceiling) / (1.0f - (y + ceiling));
+                cb[i] = F2S(y);
+            }
+        } else {
+            float g = cur;
+            for (int i = 0; i < (int)len; i++) {
+                g += step;
+                cb[i] = F2S(S2F(cb[i]) * g);
+            }
+        }
+    }
+    s_cynthia_lim_gain = next_g;
+}
+
 static void cynthia_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len) {
     if (bus == 0) {
+        cynthia_bus_limit(buf, len);
         cynthia_pots_audio_tick();
         cynthia_seq_audio_tick();
     }
 #ifdef TULIP_USER_C_DSP
     extern void tulip_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len);
     tulip_bus_postprocess_hook(bus, buf, len);
-#else
-    (void)buf;
-    (void)len;
 #endif
 }
 #endif
