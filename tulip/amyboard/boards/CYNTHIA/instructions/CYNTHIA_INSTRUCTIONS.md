@@ -873,6 +873,30 @@ read-only pots view and the parameter overlay both name the *mapped* parameter.
 Persistence is defensive: a corrupt or out-of-range map falls back to identity,
 and saving preserves other keys in `state.json`.
 
+### 13.2e Experimental MIDI looper
+
+From PLAY, push **right and hold the joystick click**, or choose **MIDI Looper**
+in local settings. K1 sets tempo (40–240 BPM), K2 chooses 1, 2 or 4 bars of 4/4
+before the first take. The beat strip shows the shared playhead. DSP is AMY's
+smoothed render time as a percentage of one audio block, not total CPU usage.
+
+1. Choose a sound in PLAY, open the looper and click to arm. Play the first key
+   to start. After one cycle recording closes automatically and the take repeats.
+   A click before the first note cancels; during a take it finishes early.
+2. Prev returns to PLAY without stopping the loop. Choose another sound, return
+   to the looper, select a different row with up/down, and repeat. Start anywhere
+   in the groove: a take lasts one full cycle even across the downbeat.
+3. Recording on a used row adds notes to its original sound. The keyboard still
+   monitors the live instrument. Hold Prev after a take to undo that pass.
+   **Hold Next to erase the selected track.** Clearing the final track unlocks K2.
+
+Next stops or restarts all tracks from beat one. Left mutes the selected row,
+right unmutes. The columns show track number, patch, note count, K3 level (%)
+and K4 transpose (±12 semitones). Octave buttons still shift the keyboard.
+Each row holds up to 96 keyboard notes, with three simultaneous playback voices.
+The four parts use independent synths; bus effects and sampler PCM remain shared.
+This is a RAM-only sketchpad: no project save, audio recording or knob automation.
+
 ### 13.3 BLE-MIDI (port of the original `InstrumentBLE.cpp`)
 
 `cynthia/ble_midi.py` advertises the standard BLE-MIDI service

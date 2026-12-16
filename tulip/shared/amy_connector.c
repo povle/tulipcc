@@ -151,6 +151,7 @@ static uint8_t tulip_render_hook_chain(uint16_t osc, SAMPLE *buf, uint16_t len) 
 }
 #endif
 #ifdef CYNTHIA
+#include "cynthia_loop.h"
 extern void cynthia_pots_audio_tick(void);
 extern void cynthia_seq_audio_tick(void);
 
@@ -213,6 +214,7 @@ static void cynthia_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len
         cynthia_bus_limit(buf, len);
         cynthia_pots_audio_tick();
         cynthia_seq_audio_tick();
+        cynthia_loop_tick();
     }
 #ifdef TULIP_USER_C_DSP
     extern void tulip_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len);

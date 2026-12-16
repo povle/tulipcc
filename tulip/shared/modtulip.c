@@ -754,6 +754,7 @@ STATIC mp_obj_t tulip_i2c_bg_errors(void) {
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_i2c_bg_errors_obj, tulip_i2c_bg_errors);
 
 #ifdef CYNTHIA
+#include "cynthia_loop.h"
 extern void cynthia_get_knobs(float *out_knobs, uint8_t count);
 extern void cynthia_get_joystick(float *out_x, float *out_y, bool *out_btn);
 extern uint8_t cynthia_get_buttons(void);
@@ -1245,6 +1246,29 @@ STATIC mp_obj_t tulip_cynthia_seq_status(void) {
     return mp_obj_new_tuple(3, items);
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_seq_status_obj, tulip_cynthia_seq_status);
+
+#ifdef CYNTHIA
+STATIC mp_obj_t tulip_cynthia_loop_control(mp_obj_t action, mp_obj_t track, mp_obj_t value) {
+    return mp_obj_new_bool(cynthia_loop_control(mp_obj_str_get_str(action),
+        mp_obj_get_int(track), mp_obj_get_int(value)));
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_3(tulip_cynthia_loop_control_obj, tulip_cynthia_loop_control);
+
+STATIC mp_obj_t tulip_cynthia_loop_status(void) {
+    cynthia_loop_status_t s;
+    cynthia_loop_status(&s);
+    mp_obj_t counts[LOOP_TRACKS];
+    for (int i = 0; i < LOOP_TRACKS; i++) counts[i] = MP_OBJ_NEW_SMALL_INT(s.counts[i]);
+    mp_obj_t items[] = {
+        mp_obj_new_bool(s.playing), MP_OBJ_NEW_SMALL_INT(s.armed), mp_obj_new_bool(s.recording),
+        MP_OBJ_NEW_SMALL_INT(s.position), MP_OBJ_NEW_SMALL_INT(s.length),
+        MP_OBJ_NEW_SMALL_INT(s.bpm), MP_OBJ_NEW_SMALL_INT(s.muted),
+        mp_obj_new_tuple(LOOP_TRACKS, counts),
+    };
+    return mp_obj_new_tuple(MP_ARRAY_SIZE(items), items);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_loop_status_obj, tulip_cynthia_loop_status);
+#endif
 
 STATIC mp_obj_t tulip_cynthia_i2c_write(mp_obj_t port_obj, mp_obj_t addr_obj, mp_obj_t buf_obj) {
     int port = mp_obj_get_int(port_obj);
@@ -2589,6 +2613,10 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_seq_start), MP_ROM_PTR(&tulip_cynthia_seq_start_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_seq_stop), MP_ROM_PTR(&tulip_cynthia_seq_stop_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_seq_status), MP_ROM_PTR(&tulip_cynthia_seq_status_obj) },
+#ifdef CYNTHIA
+    { MP_ROM_QSTR(MP_QSTR_cynthia_loop_control), MP_ROM_PTR(&tulip_cynthia_loop_control_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_loop_status), MP_ROM_PTR(&tulip_cynthia_loop_status_obj) },
+#endif
     { MP_ROM_QSTR(MP_QSTR_cynthia_i2c_write), MP_ROM_PTR(&tulip_cynthia_i2c_write_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_display_flush), MP_ROM_PTR(&tulip_cynthia_display_flush_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_mic_record), MP_ROM_PTR(&tulip_cynthia_mic_record_obj) },

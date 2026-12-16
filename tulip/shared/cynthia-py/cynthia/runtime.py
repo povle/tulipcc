@@ -30,6 +30,7 @@ import tulip
 
 from . import surface, midi, display, i18n, gestures, ble_midi as _ble_mod, stepseq
 from .i18n import t
+from .looper import Looper
 
 # Button indices within spark_main's control-button events (§10.1).
 BTN_OCTAVE_DOWN = 0
@@ -337,6 +338,7 @@ _LED_SCRATCH = [0.0] * 16
 # 16-step polyphonic sequencer (shares the 16 pot LEDs + active MIDI channel).
 _stepseq = stepseq.StepSequencer()
 _seq_active = False
+_looper = Looper()
 
 # --- Menu-diving direct knob control & LED indicators -----------------------
 # Whenever a menu screen is open, specific endless knobs act directly on that
@@ -366,6 +368,8 @@ def _menu_knob_mask():
     """Bitmask of physical knobs (0..15) currently claimed by the open menu."""
     if _seq_active:
         return 0x003F  # K1..K6: BPM, Len, Div, Gate, Cursor, Velocity
+    if _looper.active:
+        return 0x000F  # K1..K4: BPM, bars, track level, transpose
     if _local_active:
         rows = _local_rows()
         m = 0x8000     # K16 (idx 15): scroll list
@@ -462,7 +466,16 @@ def _handle_menu_knob(ch, d, now):
     consumed = True
     changed = False
 
-    if _local_active:
+    if _looper.active:
+        scale = (120, 8, 100, 24)[ch]
+        n = int(acc * scale)
+        if n:
+            acc -= n / scale
+            message = _looper.adjust(ch, n)
+            if message:
+                toast(message, 600)
+            changed = True
+    elif _local_active:
         rows = _local_rows()
         if ch == 15:
             step_sz = 1.0 / 14.0
@@ -1065,7 +1078,10 @@ def play(name):
     # All-notes-off first so the previous instrument isn't left droning.
     import amyboard
     import amy
-    amy.send(reset=amy.RESET_ALL_NOTES)
+    # stop() already released the keyboard. A global panic would also cut
+    # sustained notes on independent looper synths during a patch change.
+    if not _looper.playing:
+        amy.send(reset=amy.RESET_ALL_NOTES)
     amyboard.run_sketch()
 
     # Grab the engine + patch provider the sketch exposes (duck-typed hooks).
@@ -1553,6 +1569,8 @@ def _poll_body(tick):
     # changing a synth parameter or menu row can never delay a due step.
     if _stepseq.tick() and _seq_active:
         mark_dirty()
+    if _looper.active and _looper.refresh(now):
+        mark_dirty()
 
     t0 = time.ticks_us() if _PROFILE else 0
     surface.poll(now)
@@ -1610,7 +1628,7 @@ def _poll_body(tick):
     joy = surface.joystick()
     ui_open = (_menu_active or _settings_active or _save_menu_active
                or _patch_list_active or _pots_active or _local_active
-               or _pots_debug or _seq_active)
+               or _pots_debug or _seq_active or _looper.active)
     if ui_open:
         # Keep pitch bend centered while any menu is open: clicking or pushing
         # the stick to enter a menu could otherwise leave the synth detuned.
@@ -1648,6 +1666,12 @@ def _poll_body(tick):
     elif _seq_active:
         if joy is not None:
             _handle_joystick_seq(jx, jy)
+    elif _looper.active and joy is not None:
+        dx = _joy_axis(0, jx, now)
+        dy = _joy_axis(1, jy, now)
+        if dx or dy:
+            _looper.move(dx, dy)
+            mark_dirty()
 
     # Hold gestures (chords and axis holds). Single-button holds arrive as
     # long_press events from the C input task; these cover what an event
@@ -1948,6 +1972,9 @@ def _handle_event(ev):
             elif kind == "short_press" and idx == BTN_OCTAVE_UP:
                 _local_step_current(1)
             return
+        if _looper.active:
+            _handle_loop_button(idx, kind)
+            return
         if _seq_active:
             if kind == "short_press" and idx == 4:
                 _stepseq.toggle_play()
@@ -1990,7 +2017,7 @@ def _handle_event(ev):
             kind = "short_press"
         # Single-button holds come from C; sample direction only on that event.
         if kind == "long_press" and idx == 4:
-            # Idle PLAY: UP + hold click opens Sequencer, DOWN retains Pots.
+            # Idle PLAY: UP = Sequencer, DOWN = Pots, RIGHT = MIDI Looper.
             # Center retains Browser. No axis-only timer or new button chord.
             if _ui_free():
                 joy = surface.joystick()
@@ -2000,6 +2027,9 @@ def _handle_event(ev):
                         return
                     if joy[1] < 0.3:
                         open_pots()
+                        return
+                    if joy[0] > 0.7:
+                        open_looper()
                         return
             if _pots_debug:
                 close_pot_debug()
@@ -3481,8 +3511,11 @@ def _draw_ui(force=False):
         _draw_pot_debug(disp)
         disp.show()
         return
-    if _seq_active:
-        _stepseq.draw_ui(disp)
+    if _seq_active or _looper.active:
+        if _looper.active:
+            _looper.draw(disp)
+        else:
+            _stepseq.draw_ui(disp)
         if _toast_active():
             _draw_toast(disp)
         disp.show()
@@ -3838,12 +3871,13 @@ _knob_map = list(range(16))
 def _local_rows():
     """Rows for the per-instrument settings panel.
 
-    Sequencer is always first, then instrument-specific parameters exposed by
+    Sequencer and Looper first, then instrument-specific parameters exposed by
     `engine.local_settings_rows()` (e.g. DX7 full 6-operator editor, Juno
     chorus/noise/VCF/VCA, Sampler rec/loop), followed by standard rows.
     Row tuple: (key, kind, label_or_key, value_str_or_None).
     """
-    rows = [("seq", "action", "sequencer", None)]
+    rows = [("seq", "action", "sequencer", None),
+            ("looper", "action", "looper", None)]
     if _engine is not None and hasattr(_engine, "local_settings_rows"):
         try:
             for item in _engine.local_settings_rows():
@@ -3979,7 +4013,7 @@ def _draw_local_ui(disp):
                 val = disp.fit_text(display.FONT_5X7, str(current_patch_name() or "---"), 54)
                 vw = disp.str_width(display.FONT_5X7, val)
                 label = disp.fit_text(display.FONT_5X7, raw_lbl, max(42, row_w - vw - 8))
-            elif key in ("knobs", "save", "global"):
+            elif key in ("looper", "knobs", "save", "global"):
                 val = ">"
                 label = disp.fit_text(display.FONT_5X7, raw_lbl, row_w - 14)
             else:
@@ -4042,6 +4076,8 @@ def _local_activate():
         _local_step_current(1)
     elif key == "seq":
         open_sequencer()
+    elif key == "looper":
+        open_looper()
     elif key == "patch":
         close_local_settings()
         _toggle_patch_list()
@@ -4089,6 +4125,43 @@ def _handle_joystick_local(jx, jy):
     if changed:
         mark_dirty()
 
+# --- MIDI looper ------------------------------------------------------------
+def open_looper():
+    global _local_active
+    _local_active = False
+    _looper.active = True
+    _looper.refresh()
+    _joy_reset()
+    _push_led_levels()
+    _draw_ui(force=True)
+
+
+def _handle_loop_button(idx, kind):
+    short = kind == "short_press"
+    if (short and idx == BTN_PATCH_PREV) or (not short and idx == 4):
+        # Never leave a hidden take armed. Playback continues across sketches.
+        _looper.command("finish")
+        _looper.active = False
+        _joy_reset()
+        _push_led_levels()
+    elif short and idx == 4:
+        message = _looper.record(current_patch_name() or _name or "MIDI")
+        if message:
+            toast(message)
+    elif idx == BTN_PATCH_NEXT:
+        if short:
+            _looper.command("stop" if _looper.playing or _looper.armed >= 0 else "play")
+        else:
+            _looper.command("clear")
+            toast(t("seq_cleared"), 600)
+    elif idx == BTN_PATCH_PREV:
+        toast(t("loop_undo") if _looper.command("undo") else t("loop_no_undo"), 700)
+    elif idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP) and not _gesture_active("calibrate"):
+        before = midi.octave_shift()
+        _octave_feedback(before, midi.octave_shift(before + (1 if idx == BTN_OCTAVE_UP else -1)))
+    _draw_ui(force=True)
+
+
 # --- 16-step sequencer screen ------------------------------------------------
 def open_sequencer():
     global _seq_active, _local_active
@@ -4134,7 +4207,7 @@ def _handle_joystick_seq(jx, jy):
 def _ui_free():
     return not (_menu_active or _settings_active or _save_menu_active
                 or _patch_list_active or _pots_active or _local_active
-                or _pots_debug or _seq_active or _STOP_POLL or not _running)
+                or _pots_debug or _seq_active or _looper.active or _STOP_POLL or not _running)
 
 
 def _both_octave_held():

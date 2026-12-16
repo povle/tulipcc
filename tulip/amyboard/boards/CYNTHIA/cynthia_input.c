@@ -1,5 +1,6 @@
 #ifdef ESP_PLATFORM
 #include "cynthia_input.h"
+#include "cynthia_loop.h"
 #include "cynthia_wdt.h"
 #include "pins.h"
 
@@ -171,6 +172,9 @@ static volatile uint32_t s_midi_tap_dropped = 0;
 
 static void midi_tap_push(const uint8_t *msg, uint8_t len) {
     if (len == 0 || len > 3) return;
+    // Time-stamp directly against the audio clock, before the lossy UI ring.
+    if (len == 3 && (msg[0] == 0x90 || msg[0] == 0x80))
+        cynthia_loop_key(msg[1], msg[0] == 0x90 ? msg[2] : 0);
     uint8_t head = s_midi_tap_head;
     uint8_t next = (uint8_t)((head + 1) % MIDI_TAP_SIZE);
     if (next == s_midi_tap_tail) {

@@ -108,6 +108,19 @@ _EN = {
     "seq_rest": "rest",
     "seq_clear_hint": "NEXT:clr",
     "seq_cleared": "CLEARED",
+    "looper": "MIDI LOOPER",
+    "loop_stop": "STOP",
+    "loop_play": "PLAY",
+    "loop_arm": "ARM",
+    "loop_rec": "REC",
+    "loop_hint": "Click:REC Next:RUN 3:Vol 4:Key",
+    "loop_wait": "Play a key / click to cancel",
+    "loop_take": "One pass / click to finish",
+    "loop_full": "Track full",
+    "loop_no_sound": "No synth available",
+    "loop_locked": "Clear tracks first",
+    "loop_undo": "Take undone",
+    "loop_no_undo": "Nothing to undo",
 }
 
 _RU = {
@@ -190,6 +203,19 @@ _RU = {
     "seq_rest": "пауза",
     "seq_clear_hint": "ДАЛ:очист",
     "seq_cleared": "ОЧИЩЕНО",
+    "looper": "MIDI ЛУПЕР",
+    "loop_stop": "СТОП",
+    "loop_play": "ИГРА",
+    "loop_arm": "ЖДУ",
+    "loop_rec": "ЗАП",
+    "loop_hint": "Клик:ЗАП Дал:ПУСК 3:Ур 4:Тон",
+    "loop_wait": "Сыграйте / клик для отмены",
+    "loop_take": "Один круг / клик для выхода",
+    "loop_full": "Трек заполнен",
+    "loop_no_sound": "Нет синтезатора",
+    "loop_locked": "Сначала сотрите треки",
+    "loop_undo": "Дубль отменён",
+    "loop_no_undo": "Нет дубля для отмены",
 }
 
 _TABLES = {"en": _EN, "ru": _RU}
