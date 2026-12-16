@@ -5,7 +5,7 @@
 #   - 16 NeoPixels under the 16 pots map 1:1 to steps 0..15.
 #   - In Sequencer view:
 #       Active playhead step : bright green   (0, 255, 40)
-#       Selected cursor step : amber/gold     (255, 165, 0)  (or cyan-white if playhead)
+#       Selected cursor step : white          (or ice-cyan if playhead)
 #       Programmed step      : cool cyan/blue (0, 110, 255)
 #       Empty step in length : dim warm white (16, 16, 16)
 #       Beyond loop length   : off            (0, 0, 0)
@@ -13,6 +13,8 @@
 #       Only the active playhead LED overlays green (0, 255, 40), while all
 #       other 15 LEDs continue showing live synth knob parameter levels!
 #
+# Direct access from PLAY: push joystick UP and hold its click for 800 ms.
+# A normal short click still opens local settings (Sequencer is its first row).
 # Controls inside the Sequencer screen:
 #   - 28-key keyboard      : press a key (or chord!) to record it onto the
 #                            selected step and auto-advance to the next step.
@@ -23,10 +25,11 @@
 #   - Joystick Click (B4)  : Play / Stop transport.
 #   - BTN3 (Next)          : Clear current step (rest) and advance cursor;
 #                            Long-press BTN3 = clear entire pattern.
-#   - BTN2 (Prev)          : Exit sequencer screen (playback keeps running!).
-#   - Oct- / Oct+          : Quick BPM -5 / +5 (or octave shift when playing keys).
-#   - Pots (while on screen): still tweak the live instrument so you can sculpt
-#                            cutoff/resonance while programming a groove!
+#   - BTN2 (Prev), or long joystick click: return to instrument; playback stays on.
+#   - Oct- / Oct+          : adjust the focused transport parameter, or change
+#                            keyboard octave while the step grid is focused.
+#   - K1..K6               : BPM, length, division, gate, step cursor, velocity.
+#   - K7..K16              : continue tweaking the live instrument.
 
 import time
 import tulip

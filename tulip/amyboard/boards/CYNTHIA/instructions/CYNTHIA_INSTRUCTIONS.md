@@ -815,35 +815,54 @@ sketch that wants drums must say so in its knob lines (amyworld sketches do).
 
 ### 13.2d Gestures and per-instrument settings
 
-**All hold gestures live in `cynthia/gestures.py`.** A `HoldGesture` is
-"while `detect()` is true, wait N ms, then fire once", with `progress()` for the
-on-screen bar. Single-button holds are *not* gestures — the C input task already
-turns an 800 ms hold into a `long_press` event — so these cover only what an
-event cannot express: chords and analog-axis conditions.
+**Chord holds live in `cynthia/gestures.py`.** A `HoldGesture` waits N ms while
+its buttons are held, fires once, and provides an on-screen progress bar.
+Single-button holds arrive as an 800 ms `long_press` from the C input task.
+There is no axis-only hold timer: moving the joystick alone never opens a menu.
 
-| Gesture | Detection | Hold | Action |
-|---|---|---|---|
-| Calibrate | Octave− + Octave+ | 5 s | `calibrate_ui()` |
-| Local settings | stick held down (`jy < 0.2`) | 1.2 s | `open_local_settings()` |
+| Input in instrument PLAY | Action |
+|---|---|
+| Short joystick click | Local settings, initially selecting Sequencer |
+| Push joystick UP and hold its click for 800 ms | Open Sequencer directly |
+| Center joystick and hold its click for 800 ms | Instrument browser |
+| Push joystick DOWN and hold its click for 800 ms | Read-only pots view |
+| Hold Octave− + Octave+ together for 5 s | Calibration |
 
-Adding one is a single entry in `_gestures`; the progress overlay and the
-"suppress inputs while this gesture is held" check (`_gesture_active(name)`) pick
-it up automatically. Gestures have an `enabled` predicate so they cannot fire
-while a menu is open (the local-settings gesture requires an idle PLAY screen).
+UP/DOWN are sampled only when the long-click event arrives (`jy > 0.7` /
+`jy < 0.3`). The direct UP shortcut only applies in idle PLAY, not inside menus;
+existing back/exit actions take precedence there. After opening or closing a
+screen, return the joystick to center before navigating. Pitch bend is reset
+on the transition. Patch-button save/list holds and calibration are unchanged.
 
 **Local (per-instrument) settings** — the instrument's own panel, not the global
 one:
 
 | Row | Behaviour |
 |---|---|
+| Sequencer (always first) | opens the step editor without scrolling |
+| Instrument parameters | engine-specific rows, in their original order |
 | Patch | current patch name; stick left/right = prev/next |
 | Knobs | opens the knob-assignment editor |
 | Save patch | opens the save menu |
 | Settings | jumps to the global settings app |
 | Back | leaves |
 
-Future instrument-scoped features (a sequencer) belong here rather than in
-global settings.
+**Sequencer transport and editing.** In the editor, short joystick click starts
+from step 1 or stops and releases sequencer notes. BTN2 (Prev) or long joystick
+click returns to the instrument **without stopping playback**. To stop a
+background pattern, push UP and hold click to return directly, then short-click.
+K1–K6 control BPM, length, division, gate, step cursor, and velocity; their
+direct C synth bindings are suppressed while the editor owns them. K7–K16 still
+control the instrument. Closing restores all synth knob bindings.
+
+Play a key or chord to record the selected step; releasing all keys advances
+the cursor. BTN3 (Next) clears that step and advances; long BTN3 clears the
+pattern. Joystick up/down chooses the parameter bar or either step row;
+left/right adjusts the selected parameter or moves the step cursor.
+Octave−/+ adjusts the selected parameter on the bar, otherwise keyboard octave.
+The green playhead remains visible on the pot LEDs during background playback.
+Opening/closing the editor does not restart transport or alter its phase: step
+and gate timing remain on the C audio-sample clock, not the Python UI poll.
 
 **Knob assignments** are a physical-pot → engine-parameter-channel map,
 identity by default, persisted per instrument as `knobs` in
@@ -908,15 +927,25 @@ the scan response. 21 + 9 bytes, both under the 31-byte limit. The UUID bytes ar
 produced by `_uuid_bytes` rather than `bytes(bluetooth.UUID(...))` so the payload
 does not depend on the UUID object supporting the buffer protocol.
 
-Two correctness details worth keeping:
+Transport correctness details:
+
+- A connection toast confirms a radio link, not MIDI discovery. On first
+  enable, rebuild the MIDI service once before advertising. Turning BLE off
+  and back on also rebuilds it. Normal reconnects reuse the existing table.
+  Verify from a central that the MIDI characteristic is visible and accepts
+  notification subscriptions, not just that the device name appears.
 
 - **Echo guard.** Incoming host MIDI is injected into the shared bus, which calls
   every forwarder — including ours. Without `_echo_guard` every note would be
   sent straight back to the host (doubling, or looping with a fast host).
-- **System real-time** (`0xF8`..`0xFF`) is a complete one-byte message that can
-  appear *between* the bytes of a channel message; it must be emitted and must
-  **not** become the new running status. System common (`0xF0`..`0xF7`) is
-  dropped rather than length-parsed, so a sysex cannot eat the next message.
+- **Per-message timestamps.** Strip the packet header once, then each timestamp
+  before interpreting the following MIDI status or running-status data. A
+  timestamp can equal `0x90` or `0xF8`; it is not itself a note or MIDI clock.
+  Running status with and without a fresh timestamp is supported within a packet.
+- **System real-time** (`0xF8`..`0xFF`) is a complete one-byte message and must
+  **not** become the new running status. BLE-MIDI deinterleaves it from channel
+  messages. System common/SysEx (`0xF0`..`0xF7`) remains unsupported and is dropped.
+  Packet grammar: [MMA RP-052 §7](https://hangar42.nl/wp-content/uploads/2017/10/BLE-MIDI-spec.pdf).
 - Inbound writes are handed to the VM with `micropython.schedule()`, never
   processed on the NimBLE task (same reason `cynthia_input.c` uses
   `mp_sched_schedule`).
@@ -936,6 +965,24 @@ the whole boot down — no REPL, no UI, nothing to recover with (observed as
 `Guru Meditation Error: Core 0 panic'ed (StoreProhibited)` right after flashing).
 The runtime starts it ~2.5 s into a stable PLAY session
 (`runtime._maybe_start_ble`), and the settings toggle starts/stops it live.
+
+The transport initializes its radio singleton before first use; a missing
+`_ble = None` previously made every start fail with `NameError`, independently
+of the compile gates above. `start()` now returns false when advertising fails,
+and does not restart an already-connected radio. Turning BLE off cancels
+advertising, disconnects the central, removes the MIDI forwarder, and rejects
+late writes/deliveries. Disconnect housekeeping stays on the VM poll, not IRQ.
+
+For diagnosis, inspect `ble_midi.status()` (including `error`, `sent`,
+`received`, `rx_dropped`) and the saved `settings.get("ble_midi_enabled")`.
+The Settings status row shows startup errors rather than disguising them as
+Off. If the crash guard disabled BLE, enable it explicitly in Settings after
+addressing the fault; changing the firmware does not overwrite that saved choice.
+Host checks should cover first start, failed advertising, repeated start while
+connected, stop/disconnect/re-enable, and timestamped running-status packets.
+Hardware acceptance still requires discovery from a BLE-MIDI client, notes in
+both directions, reconnect, and live disable/re-enable; a host stub cannot prove
+radio behavior.
 
 Two rules for the IRQ handler, both learned the hard way:
 

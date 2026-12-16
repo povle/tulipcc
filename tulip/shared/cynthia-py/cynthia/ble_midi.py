@@ -66,6 +66,7 @@ _state = {
     "error": None,
     "sent": 0,
     "received": 0,
+    "rx_dropped": 0,
     # Bumped on every successful connection, so the UI can notice a new link
     # without polling the whole status dict (which allocates) each frame.
     "conn_seq": 0,
@@ -73,6 +74,7 @@ _state = {
 
 _need_adv = False
 _need_all_notes_off = False
+_ble = None
 _conn = None
 _handle = None
 _irq_set = False
@@ -198,17 +200,19 @@ def _adv_payloads(name):
 
 def _advertise():
     if _ble is None or not _state["enabled"]:
-        return
+        return False
     try:
         adv, resp = _adv_payloads(_state["name"])
         _ble.gap_advertise(_ADV_INTERVAL_US, adv_data=adv, resp_data=resp,
                            connectable=True)
         _state["advertising"] = True
         _state["error"] = None
+        return True
     except Exception as e:
         _state["advertising"] = False
         _state["error"] = repr(e)
         print("cynthia: BLE advertise failed:", e)
+        return False
 
 
 # --- IRQ ------------------------------------------------------------------
@@ -223,6 +227,8 @@ def _irq(event, data):
     down. Re-advertising is done by the poll (_service()).
     """
     global _conn, _need_adv, _need_all_notes_off
+    if not _state["enabled"]:
+        return
     try:
         if event == _IRQ_CENTRAL_CONNECT:
             conn_handle, _addr_type, _addr = data
@@ -231,22 +237,26 @@ def _irq(event, data):
             _state["advertising"] = False
             _state["conn_seq"] += 1
         elif event == _IRQ_CENTRAL_DISCONNECT:
+            if data[0] != _conn:
+                return
             _conn = None
             _state["connected"] = False
             _need_adv = True
             _need_all_notes_off = True
         elif event == _IRQ_GATTS_WRITE:
             conn_handle, attr_handle = data
-            if attr_handle != _handle:
+            if conn_handle != _conn or attr_handle != _handle:
                 return
             payload = bytes(_ble.gatts_read(attr_handle))
             micropython.schedule(_deliver, payload)
     except Exception:
-        _state["rx_dropped"] = _state.get("rx_dropped", 0) + 1
+        _state["rx_dropped"] += 1
         _state["error"] = "irq fault"
 
 def _deliver(payload):
     """Parse a BLE-MIDI packet and feed AMY's normal MIDI path."""
+    if not _state["enabled"] or not _state["connected"]:
+        return
     try:
         _inject_incoming(payload)
     except Exception as e:
@@ -257,14 +267,9 @@ def _deliver(payload):
 
 def _inject_incoming(data):
     """Parse a BLE-MIDI notification into AMY's MIDI parser."""
-    if data is None or len(data) < 3:
+    if data is None or len(data) < 3 or not data[0] & 0x80:
         return
-    i = 0
-    # BLE-MIDI packets begin with header (bit7 set) + timestamp (bit7 set).
-    if data[0] & 0x80:
-        i = 1
-    if i < len(data) and data[i] & 0x80:
-        i += 1
+    i = 1  # packet header; timestamp bytes are handled below
     status = 0
     need = 0
     got = 0
@@ -273,6 +278,14 @@ def _inject_incoming(data):
     while i < len(data):
         b = data[i]
         i += 1
+        # Every MIDI status has a timestamp before it. Running-status data
+        # may have one too. A timestamp can itself be 0x90 or 0xF8: never
+        # mistake it for a note status or a clock message.
+        if b & 0x80:
+            if i >= len(data):
+                break
+            b = data[i]
+            i += 1
         if b & 0x80:
             # System real-time (0xF8..0xFF) is a COMPLETE one-byte message and
             # must not become the new running status: it may appear anywhere,
@@ -358,14 +371,10 @@ def _notify(msg):
 
 # --- lifecycle ------------------------------------------------------------
 
-def start(name=None, task_runner=None):
-    """Begin advertising BLE-MIDI. Idempotent.
-
-    `task_runner` is accepted for backwards compatibility and ignored: the raw
-    API needs no task (see the module docstring).
-    """
+def start(name=None):
+    """Begin advertising BLE-MIDI. Idempotent while advertising or connected."""
     global _ble, _handle, _irq_set
-    if _state["enabled"] and _state["advertising"]:
+    if _state["enabled"] and (_state["advertising"] or _state["connected"]):
         return True
     if name:
         _state["name"] = name
@@ -387,25 +396,31 @@ def start(name=None, task_runner=None):
             _ble.irq(_irq)
             _irq_set = True
 
-        # Register once; re-registering on every start() would leak handles.
+        svc = bluetooth.UUID(SERVICE_UUID)
+        ch = bluetooth.UUID(CHAR_UUID)
+        flags = (bluetooth.FLAG_READ | bluetooth.FLAG_WRITE
+                 | bluetooth.FLAG_WRITE_NO_RESPONSE | bluetooth.FLAG_NOTIFY)
+        services = ((svc, ((ch, flags),)),)
+        # On cold start NimBLE can return a valid local handle while a central
+        # discovers no services. Rebuild once before exposing the advertisement.
+        # MicroPython replaces the entire table; only the last handle is valid.
+        # An explicit off/on also rebuilds it, unlike ordinary reconnects.
         if _handle is None:
-            svc = bluetooth.UUID(SERVICE_UUID)
-            ch = bluetooth.UUID(CHAR_UUID)
-            flags = (bluetooth.FLAG_READ | bluetooth.FLAG_WRITE
-                     | bluetooth.FLAG_WRITE_NO_RESPONSE | bluetooth.FLAG_NOTIFY)
-            ((_handle,),) = _ble.gatts_register_services(((svc, ((ch, flags),)),))
+            _ble.gatts_register_services(services)
+        ((_handle,),) = _ble.gatts_register_services(services)
 
         _state["enabled"] = True
         _state["error"] = None
-        _advertise()
+        if not _advertise():
+            stop()
+            return False
 
         # Tap the internal MIDI bus.
         from . import midi as _midi
         _midi.add_forwarder(_on_internal_midi)
         return True
     except Exception as e:
-        _state["enabled"] = False
-        _state["advertising"] = False
+        stop()
         _state["error"] = repr(e)
         print("cynthia: BLE MIDI start failed:", e)
         return False
@@ -413,11 +428,15 @@ def start(name=None, task_runner=None):
 
 def stop():
     """Stop advertising and drop the connection."""
-    global _conn
+    global _conn, _need_adv, _need_all_notes_off
+    conn = _conn
     _state["enabled"] = False
     _state["advertising"] = False
     _state["connected"] = False
     _conn = None
+    _need_adv = False
+    if conn is not None:
+        _need_all_notes_off = True
     try:
         from . import midi as _midi
         _midi.remove_forwarder(_on_internal_midi)
@@ -428,3 +447,8 @@ def stop():
             _ble.gap_advertise(None)
         except Exception:
             pass
+        if conn is not None:
+            try:
+                _ble.gap_disconnect(conn)
+            except Exception:
+                pass

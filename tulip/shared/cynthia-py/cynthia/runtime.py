@@ -1985,21 +1985,19 @@ def _handle_event(ev):
             if _gesture_active("calibrate"):
                 return
             kind = "short_press"
-        # Long-press on joystick button (idx 4) opens menu (C++ System.cpp)
+        # Single-button holds come from C; sample direction only on that event.
         if kind == "long_press" and idx == 4:
-            # Long joystick press is the universal "back to BROWSER" (§7), so it
-            # must also leave the settings app rather than stack menus.
-            # Long-press with the stick pushed DOWN = per-instrument panel.
-            # The stick's Y is otherwise unused (it sends CC1 as a mod wheel),
-            # and the centered long-press keeps opening the browser, so the two
-            # gestures cannot collide.
-            if not _pots_active:
+            # Idle PLAY: UP + hold click opens Sequencer, DOWN retains Pots.
+            # Center retains Browser. No axis-only timer or new button chord.
+            if _ui_free():
                 joy = surface.joystick()
-                stick_down = joy is not None and joy[1] < 0.3
-                if stick_down and not (_menu_active or _settings_active
-                                       or _save_menu_active or _patch_list_active):
-                    open_pots()
-                    return
+                if joy is not None:
+                    if joy[1] > 0.7:
+                        open_sequencer()
+                        return
+                    if joy[1] < 0.3:
+                        open_pots()
+                        return
             if _pots_debug:
                 close_pot_debug()
             elif _local_active:
@@ -2179,10 +2177,8 @@ def _handle_event(ev):
 
 # --- Settings app (§17) ---------------------------------------------------
 # A peer of the instruments in the menu: same cursor space, its own screen.
-# Every row edits one key in /user/settings.json (cynthia/settings.py). Changes
-# apply immediately where that is safe; the BLE enable takes effect at the next
-# boot because bringing the stack up mid-flight would need a reboot of the
-# radio, and a stalled advertisement is worse than a deferred one.
+# Every row edits one key in /user/settings.json (cynthia/settings.py).
+# Changes apply immediately; BLE start/stop errors appear in its status row.
 
 _settings_active = False
 _settings_row = 0
@@ -2265,14 +2261,13 @@ def settings_value_text(key, value):
         st = _ble.status()
         if not _ble.is_available():
             return "n/a"
+        if st["error"]:
+            # Failed startup may leave enabled=False; do not hide it as Off.
+            return t("ble_error")
         if not st["enabled"]:
             return t("ble_off")
         if st["connected"]:
             return t("connected")
-        if st["error"]:
-            # Surface the real reason: "Advertising" while the radio rejected
-            # the advertisement is what made this look like it worked.
-            return t("ble_error")
         return t("advertising")
     if key == "locale":
         return "Русский" if value == "ru" else "English"
@@ -3833,12 +3828,12 @@ _knob_map = list(range(16))
 def _local_rows():
     """Rows for the per-instrument settings panel.
 
-    Starts with any instrument-specific parameters exposed by
+    Sequencer is always first, then instrument-specific parameters exposed by
     `engine.local_settings_rows()` (e.g. DX7 full 6-operator editor, Juno
     chorus/noise/VCF/VCA, Sampler rec/loop), followed by standard rows.
     Row tuple: (key, kind, label_or_key, value_str_or_None).
     """
-    rows = []
+    rows = [("seq", "action", "sequencer", None)]
     if _engine is not None and hasattr(_engine, "local_settings_rows"):
         try:
             for item in _engine.local_settings_rows():
@@ -3846,7 +3841,6 @@ def _local_rows():
                 rows.append((k, "eng", lbl, val))
         except Exception:
             pass
-    rows.append(("seq", "action", "sequencer", None))
     rows.append(("patch", "patch", "patch", None))
     rows.append(("knobs", "action", "knob_map", None))
     if _engine is not None and hasattr(_engine, "save_patch_state"):
@@ -4037,7 +4031,6 @@ def _local_activate():
     if kind == "eng":
         _local_step_current(1)
     elif key == "seq":
-        close_local_settings()
         open_sequencer()
     elif key == "patch":
         close_local_settings()
@@ -4088,7 +4081,9 @@ def _handle_joystick_local(jx, jy):
 
 # --- 16-step sequencer screen ------------------------------------------------
 def open_sequencer():
-    global _seq_active
+    global _seq_active, _local_active
+    # Switch directly without painting PLAY or briefly restoring synth bindings.
+    _local_active = False
     _seq_active = True
     _stepseq.reset_rec_state()
     _joy_reset()
