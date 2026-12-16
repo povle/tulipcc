@@ -1360,7 +1360,7 @@ def _draw_toast(disp):
     disp.fill_rect(bx, by, box_w, bh, 1)
     disp.rect(bx + 1, by + 1, box_w - 2, bh - 2, 0)
     disp.draw_str(display.FONT_5X7, bx + (box_w - w) // 2, by + 11, text, 0)
-_last_ble_seq = 0
+_ble_connected = False
 _low_batt_at = 0
 _ble_start_at = None       # ticks_ms when BLE should come up (None = not queued)
 _ble_trust_at = None       # when an up-and-running radio stops being suspect
@@ -1399,13 +1399,14 @@ def _maybe_start_ble(now):
 
 def _poll_notices(now):
     """Rare, cheap notifications: BLE link up, battery low."""
-    global _last_ble_seq, _low_batt_at
+    global _ble_connected, _low_batt_at
     try:
         _ble_mod.service()      # re-advertise after a disconnect, if needed
-        seq = _ble_mod.connection_seq()
-        if seq != _last_ble_seq:
-            _last_ble_seq = seq
-            if seq:
+        connected = _ble_mod.is_connected()
+        if connected != _ble_connected:
+            _ble_connected = connected
+            mark_dirty()
+            if connected:
                 toast(t("ble_connected"), 1200)
     except Exception:
         pass
@@ -1618,7 +1619,8 @@ def _poll_body(tick):
     elif joy is not None:
         jx, jy, j_btn = joy
         midi.pitch_bend((jx - 0.5) * 2.0)
-        midi.cc(1, jy * 127)
+        # CC1 is unipolar: center and down are off, full up is 127.
+        midi.cc(1, (jy - 0.5) * 254 if jy > 0.5 else 0)
     if joy is not None:
         jx, jy, j_btn = joy
     # Joystick menu navigation (C++ System.cpp handleInstrumentMenu).
@@ -1824,6 +1826,7 @@ def _joy_reset():
     # Immediately re-center pitch bend on menu open/close transitions so a
     # stick deflected during a click/long-press never leaves the synth bent.
     midi.pitch_bend(0.0)
+    midi.cc(1, 0)
 
 def _handle_joystick_menu(jx, jy):
     """Step the grid cursor: up/down = row, left/right = slot (pages included)."""
@@ -3591,6 +3594,13 @@ def _draw_ui(force=False):
             batt_v = tulip.cynthia_battery_voltage()
         disp.draw_header(octave=midi.octave_shift(), inst_name=inst_title,
                          battery_v=batt_v)
+        if _ble_connected:
+            # Bluetooth rune in the gap between the centered title and voltage.
+            disp.vline(94, 0, 9, 1)
+            disp.line(94, 0, 96, 2, 1)
+            disp.line(96, 2, 92, 6, 1)
+            disp.line(92, 2, 96, 6, 1)
+            disp.line(96, 6, 94, 8, 1)
 
     if _toast_active() and not (_menu_active or _settings_active
                                 or _save_menu_active or _patch_list_active):

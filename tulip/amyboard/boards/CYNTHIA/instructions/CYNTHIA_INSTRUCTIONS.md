@@ -239,8 +239,8 @@ centered on a useful range, e.g. start at C3=48). Octave shift applied by the fi
 (§10.1 buttons), transparent to sketches.
 
 **Joystick in PLAY mode:** X axis → MIDI pitch bend (0xE0, same channel as keyboard),
-centered = no bend; Y axis → MIDI CC1 modulation (0xB0 CC 1). Deadzone around center; center
-detents map to neutral.
+centered = no bend; Y axis → MIDI CC1 modulation (0xB0 CC 1). Center and downward
+travel send zero; pushing up reaches 127. Opening a menu resets modulation and bend.
 
 **Patch navigation also rides MIDI** (§12): the default patch path emits Program Change
 messages, consistent with external MIDI control.
