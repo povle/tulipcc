@@ -46,7 +46,7 @@ Hardware inventory for THIS phase:
 | Resource               | Notes                                                                                       |
 | ---------------------- | ------------------------------------------------------------------------------------------- |
 | Mainboard ADS1115      | 0x48 on I2C_1 (SDA=5,SCL=4); AIN0=Joy Y, AIN1=Joy X, AIN2=Pot MUX (driven by C task)        |
-| I2S mic (ICS-43434)    | **optional, may be unpopulated**; expose to AMY like AMYboard audio-in (§15)                |
+| I2S mic (ICS-43434)    | **optional, may be unpopulated**; WS=41, SCK=42, SD=44 (U0RXD); expose to AMY like AMYboard audio-in (§15) |
 | Display                | **on Spark-main daughterboard** (SH1106 128×64, I2C Bus 1, SDA=5, SCL=4)                     |
 | Daughterboard controls | 28 chromatic keys + 4 buttons (2x MCP23017 on I2C_0), 16 pots (74HC4067 MUX) (driven by C task) |
 | Battery                | BATT_LVL=1, BAT_ST_1=2, BAT_ST_2=44                                                         |
@@ -1055,8 +1055,11 @@ the possible SPI variant.
 
 ## 15. I2S mic (ICS-43434) — optional audio input
 
-The mainboard has an **ICS-43434 I2S mic** (Board.h `MIC_*` pins). **Optional — pins may be
-unpopulated.**
+The mainboard has an **ICS-43434 I2S mic**. **Optional — pins may be unpopulated.**
+
+Pins: **WS=GPIO41, SCK=GPIO42, SD=GPIO44** (SD is U0RXD / ESP32-S3-WROOM-1 module pin 36).
+On the assembled board the mic data lands in the **right** I2S slot, so configure the RX
+channel as `right` (not `left`).
 
 Goal: expose it to AMY **the same way AMYboard exposes audio-in**, so sampling
 (`amy.load_sample` from live input) and input processing work.
