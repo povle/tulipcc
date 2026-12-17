@@ -25,3 +25,18 @@
 // TinyUSB buffer sizes
 #define CFG_TUD_MIDI_RX_BUFSIZE 512
 #define CFG_TUD_MIDI_TX_BUFSIZE 64
+
+// Separate USB identity for the CDC + MIDI + UAC2 configuration (audio bit 4).
+#define MICROPY_HW_USB_PID 0x4019
+#define MICROPY_HW_USB_PRODUCT_FS_STRING "CYNTHIA (AMYboard)"
+#define CFG_TUSB_OS OPT_OS_FREERTOS
+#define CFG_TUSB_OS_INC_PATH freertos/
+#define CFG_TUD_AUDIO 1
+#define CFG_TUD_AUDIO_FUNC_1_DESC_LEN (TUD_AUDIO_MIC_ONE_CH_DESC_LEN - (TUD_AUDIO_DESC_FEATURE_UNIT_ONE_CHANNEL_LEN))
+#define CFG_TUD_AUDIO_FUNC_1_N_AS_INT 1
+#define CFG_TUD_AUDIO_FUNC_1_CTRL_BUF_SZ 64
+#define CFG_TUD_AUDIO_ENABLE_EP_IN 1
+// One packet at a time; the master-mix ring handles drift, not TinyUSB's FIFO.
+#define CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL 0
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX 180
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ 180

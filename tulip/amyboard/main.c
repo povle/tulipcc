@@ -238,6 +238,11 @@ soft_reset:
 
     gc_init(mp_task_heap, mp_task_heap + mp_task_heap_size);
     mp_init();
+    #ifdef CYNTHIA
+    // Start after scheduler initialization; USB persists through VM soft resets.
+    extern void cynthia_usb_start(void);
+    cynthia_usb_start();
+    #endif
 
     mp_obj_list_append(mp_sys_path, MP_OBJ_NEW_QSTR(MP_QSTR__slash_lib));
 

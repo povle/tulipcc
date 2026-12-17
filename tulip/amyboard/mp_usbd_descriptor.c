@@ -31,7 +31,12 @@
 // + 8 for the MIDI/Audio Interface Association Descriptor added by hand in the
 // config array below (TUD_MIDI_DESCRIPTOR doesn't emit one). An IAD is 8 bytes;
 // this must be counted here or wTotalLength is short and enumeration breaks.
-#define CONFIG_TOTAL_LEN_MIDI  (TUD_CONFIG_DESC_LEN + TUD_MIDI_DESC_LEN + TUD_CDC_DESC_LEN + 8)
+#ifdef CYNTHIA
+#define AUDIO_DESC_LEN CFG_TUD_AUDIO_FUNC_1_DESC_LEN
+#else
+#define AUDIO_DESC_LEN 0
+#endif
+#define CONFIG_TOTAL_LEN_MIDI  (TUD_CONFIG_DESC_LEN + TUD_MIDI_DESC_LEN + TUD_CDC_DESC_LEN + 8 + AUDIO_DESC_LEN)
 
 #include "amyboard_usbd.h"
 #include "tusb.h"
@@ -65,6 +70,10 @@ enum
     ITF_NUM_CDC_DATA,
     ITF_NUM_MIDI,
     ITF_NUM_MIDI_STREAMING,
+#ifdef CYNTHIA
+    ITF_NUM_AUDIO,
+    ITF_NUM_STREAM,
+#endif
     ITF_NUM_TOTAL
 };
 
@@ -97,6 +106,27 @@ const uint8_t mp_usbd_builtin_desc_cfg[CONFIG_TOTAL_LEN_MIDI] = {
     0x08, TUSB_DESC_INTERFACE_ASSOCIATION, ITF_NUM_MIDI, 0x02, TUSB_CLASS_AUDIO, 0x01, 0x00, 0x00,
 
     TUD_MIDI_DESCRIPTOR(ITF_NUM_MIDI, 0, EPNUM_MIDI, 0x80 | EPNUM_MIDI, 64),
+
+#ifdef CYNTHIA
+    // Fixed-clock UAC2, stereo synthesizer (USB terminal type 0x0713),
+    // no host volume unit. Alt 0 reserves no bandwidth; alt 1 captures the mix.
+    TUD_AUDIO_DESC_IAD(ITF_NUM_AUDIO, 2, 0),
+    TUD_AUDIO_DESC_STD_AC(ITF_NUM_AUDIO, 0, 0),
+    TUD_AUDIO_DESC_CS_AC(0x0200, AUDIO_FUNC_MUSICAL_INSTRUMENT,
+        TUD_AUDIO_DESC_CLK_SRC_LEN + TUD_AUDIO_DESC_INPUT_TERM_LEN + TUD_AUDIO_DESC_OUTPUT_TERM_LEN, 0),
+    TUD_AUDIO_DESC_CLK_SRC(4, AUDIO_CLOCK_SOURCE_ATT_INT_FIX_CLK,
+        (AUDIO_CTRL_R << AUDIO_CLOCK_SOURCE_CTRL_CLK_FRQ_POS) |
+        (AUDIO_CTRL_R << AUDIO_CLOCK_SOURCE_CTRL_CLK_VAL_POS), 0, 0),
+    TUD_AUDIO_DESC_INPUT_TERM(1, 0x0713, 0, 4, 2, 3, 0, 0, 0),
+    TUD_AUDIO_DESC_OUTPUT_TERM(3, AUDIO_TERM_TYPE_USB_STREAMING, 0, 1, 4, 0, 0),
+    TUD_AUDIO_DESC_STD_AS_INT(ITF_NUM_STREAM, 0, 0, 0),
+    TUD_AUDIO_DESC_STD_AS_INT(ITF_NUM_STREAM, 1, 1, 0),
+    TUD_AUDIO_DESC_CS_AS_INT(3, 0, AUDIO_FORMAT_TYPE_I, AUDIO_DATA_FORMAT_TYPE_I_PCM, 2, 3, 0),
+    TUD_AUDIO_DESC_TYPE_I_FORMAT(2, 16),
+    TUD_AUDIO_DESC_STD_AS_ISO_EP(0x83, (TUSB_XFER_ISOCHRONOUS | TUSB_ISO_EP_ATT_ASYNCHRONOUS),
+        CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX, 1),
+    TUD_AUDIO_DESC_CS_AS_ISO_EP(0, 0, 0, 0),
+#endif
 
 };
 

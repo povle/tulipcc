@@ -633,6 +633,11 @@ void run_amy(uint8_t midi_out_pin) {
     mount_gamma9001_drums();
 #endif
     amy_start(amy_config);
+#ifdef CYNTHIA
+    // Leave room on core 1 for the 1 ms USB packet deadline during a render.
+    extern TaskHandle_t amy_fill_buffer_handle;
+    if (amy_fill_buffer_handle) vTaskPrioritySet(amy_fill_buffer_handle, configMAX_PRIORITIES - 2);
+#endif
     external_map = malloc_caps(amy_config.max_oscs, MALLOC_CAP_INTERNAL);
     for(uint16_t i=0;i<amy_config.max_oscs;i++) external_map[i] = 0;
     for(uint8_t i=0;i<MAX_CV_SYNTHS;i++) cv_synth_map[i] = 0;

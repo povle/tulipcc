@@ -115,6 +115,22 @@ if(MICROPY_PY_TINYUSB)
         ${MICROPY_PORT_DIR}/mp_usbd_descriptor.c
     )
 
+    if(MICROPY_BOARD STREQUAL "CYNTHIA")
+        list(APPEND MICROPY_SOURCE_TINYUSB
+            ${TINYUSB_SRC}/class/audio/audio_device.c
+            ${MICROPY_BOARD_DIR}/cynthia_usb_audio.c
+            ${MICROPY_BOARD_DIR}/cynthia_usb_stream.c
+        )
+        # Board-local call sites only. Keep both submodules unmodified.
+        set_source_files_properties(${AMY_DIR}/src/i2s.c PROPERTIES
+            COMPILE_DEFINITIONS "amy_fill_buffer=cynthia_usb_mix")
+        # Only the FreeRTOS USB task pumps TinyUSB. VM polls drain CDC instead.
+        set_source_files_properties(${MICROPY_DIR}/shared/tinyusb/mp_usbd.c PROPERTIES
+            COMPILE_DEFINITIONS "tud_task_ext=cynthia_usb_poll_cdc")
+        set_source_files_properties(${TINYUSB_SRC}/class/cdc/cdc_device.c PROPERTIES
+            COMPILE_DEFINITIONS "tud_cdc_rx_cb=cynthia_usb_rx_ready")
+    endif()
+
     list(APPEND MICROPY_INC_TINYUSB
         ${TINYUSB_SRC}
         ${MICROPY_DIR}/shared/tinyusb/
