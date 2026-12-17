@@ -491,7 +491,8 @@ static void scan_keys_and_buttons(uint32_t now_ms) {
                     s_mcp_btn_state[b] = pressed;
                     if (pressed) {
                         s_btn_press_time[b] = now_ms;
-                        s_btn_long_fired[b] = false;
+                        // End a take on Next down, not on release or a later UI poll.
+                        s_btn_long_fired[b] = b == 3 && cynthia_loop_punch_out();
                     } else {
                         if (!s_btn_long_fired[b]) {
                             queue_btn_event(b, 0); // Short press
@@ -524,7 +525,7 @@ static void scan_keys_and_buttons(uint32_t now_ms) {
                 s_joy_btn_last = joy_pressed;
                 if (joy_pressed) {
                     s_joy_press_time = now_ms;
-                    s_joy_long_fired = false;
+                    s_joy_long_fired = cynthia_loop_punch_out();
                 } else {
                     if (!s_joy_long_fired) {
                         queue_btn_event(b, 0); // Short press

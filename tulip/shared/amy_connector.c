@@ -155,7 +155,7 @@ static uint8_t tulip_render_hook_chain(uint16_t osc, SAMPLE *buf, uint16_t len) 
 extern void cynthia_pots_audio_tick(void);
 extern void cynthia_seq_audio_tick(void);
 
-// Transparent feed-forward bus-0 peak safety limiter.
+// Independent feed-forward peak limiters: a hot live patch must not duck a loop.
 // AMY's Juno LPF24 cascades two resonant biquads (peak gain = Q^2, up to 10-70x
 // when a harmonic hits the cutoff), and HPF=0 adds +7 dB (2.24x) low-band EQ
 // plus chorus (+6 dB). On chords (e.g. Combo Organ HPF=0 Cutoff=35% C-G), bus 0
@@ -166,8 +166,8 @@ extern void cynthia_seq_audio_tick(void);
 // ceiling (8.2 -> 0.82 FS, safely below FIRST_NONLIN=0.90). When a resonant
 // chord exceeds the ceiling, it smoothly ducks the block with fast 16-sample
 // attack and ~120 ms release — preserving the harmonic tone with zero hard clip.
-static float s_cynthia_lim_gain = 1.0f;
-static void cynthia_bus_limit(SAMPLE *buf, uint16_t len) {
+static float s_cynthia_lim_gain[1 + LOOP_TRACKS] = { 1, 1, 1, 1, 1 };
+static void cynthia_bus_limit(uint16_t bus, SAMPLE *buf, uint16_t len) {
     const float ceiling = 8.2f;
     const int total = (int)len * AMY_NCHANS;
     float blk_pk = 0.0f;
@@ -175,9 +175,9 @@ static void cynthia_bus_limit(SAMPLE *buf, uint16_t len) {
         float v = fabsf(S2F(buf[i]));
         if (v > blk_pk) blk_pk = v;
     }
-    float cur = s_cynthia_lim_gain;
+    float cur = s_cynthia_lim_gain[bus];
     if (blk_pk <= ceiling && cur >= 0.9995f) {
-        s_cynthia_lim_gain = 1.0f;
+        s_cynthia_lim_gain[bus] = 1.0f;
         return;
     }
     float target = (blk_pk > ceiling) ? (ceiling / blk_pk) : 1.0f;
@@ -206,15 +206,20 @@ static void cynthia_bus_limit(SAMPLE *buf, uint16_t len) {
             }
         }
     }
-    s_cynthia_lim_gain = next_g;
+    s_cynthia_lim_gain[bus] = next_g;
 }
 
 static void cynthia_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len) {
     if (bus == 0) {
-        cynthia_bus_limit(buf, len);
         cynthia_pots_audio_tick();
         cynthia_seq_audio_tick();
         cynthia_loop_tick();
+    }
+    if (bus && !cynthia_loop_bus_audible(bus)) {
+        memset(buf, 0, len * AMY_NCHANS * sizeof(*buf));
+        s_cynthia_lim_gain[bus] = 1.0f;
+    } else {
+        cynthia_bus_limit(bus, buf, len);
     }
 #ifdef TULIP_USER_C_DSP
     extern void tulip_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len);
@@ -592,6 +597,7 @@ void run_amy(uint8_t midi_out_pin) {
     extern void tulip_amy_sequencer_hook(uint32_t tick_count);
     amy_config.amy_external_sequencer_hook = tulip_amy_sequencer_hook;
 #if defined(CYNTHIA)
+    amy_config.max_buses = 1 + LOOP_TRACKS;
     amy_config.amy_external_bus_postprocess_hook = cynthia_bus_postprocess_hook;
 #elif defined(TULIP_USER_C_DSP)
     extern void tulip_bus_postprocess_hook(uint16_t bus, SAMPLE *buf, uint16_t len);

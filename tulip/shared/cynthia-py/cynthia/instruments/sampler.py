@@ -67,6 +67,7 @@ class SamplerInstrument:
         self._started = False
         self._length = 0            # total captured samples
         self._trim_len = 0          # currently loaded trimmed samples
+        self._preset = PRESET
         self._rate = MIC_RATE
         self._root = ROOT
         self._gain = 3.5            # 0..7x amp_coefs[0]
@@ -153,7 +154,7 @@ class SamplerInstrument:
         return "%d,1,%d,%.3f,%d,0" % (a, d, s, r)
 
     def _setup_synth(self):
-        """Define AMY user patch 1024 (wave=PCM, preset=1024) and load onto synth 1."""
+        """Load patch 1024 with the live sample, not a looper-owned preset."""
         if not self._trim_len:
             return
         try:
@@ -166,7 +167,7 @@ class SamplerInstrument:
                 patch=PATCH_NUM,
                 osc=0,
                 wave=amy.PCM,
-                preset=PRESET,
+                preset=self._preset,
                 mode=mode,
                 amp="%.3f,0,1,1,0" % self._gain,
                 freq="0,1,0,0,0,0,1",
@@ -300,7 +301,7 @@ class SamplerInstrument:
             pass
 
     def _load(self):
-        """Load the trimmed capture slice into AMY memory-PCM preset 1024."""
+        """Reuse the first memory-PCM slot not pinned by a recorded track."""
         if not self._length:
             return
         ls = int(self._trim_start * self._length)
@@ -310,14 +311,16 @@ class SamplerInstrument:
         loaded = 0
         if hasattr(tulip, "cynthia_mic_load_amy"):
             try:
+                preset = tulip.cynthia_loop_preset()
                 loaded = tulip.cynthia_mic_load_amy(
-                    PRESET, ls, le, float(self._root), bool(self._loop))
+                    preset, ls, le, float(self._root), bool(self._loop))
             except Exception as e:
                 print("sampler: cynthia_mic_load_amy failed:", e)
                 loaded = 0
         if loaded <= 0:
             self._status = "Load failed"
             return
+        self._preset = preset
         self._trim_len = loaded
         self._status = ""
         self._setup_synth()

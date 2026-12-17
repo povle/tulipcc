@@ -876,26 +876,32 @@ and saving preserves other keys in `state.json`.
 ### 13.2e Experimental MIDI looper
 
 From PLAY, push **right and hold the joystick click**, or choose **MIDI Looper**
-in local settings. K1 sets tempo (40–240 BPM), K2 chooses 1, 2 or 4 bars of 4/4
-before the first take. The beat strip shows the shared playhead. DSP is AMY's
-smoothed render time as a percentage of one audio block, not total CPU usage.
+in local settings. The highlighted empty row shows the live patch after `>`.
 
-1. Choose a sound in PLAY, open the looper and click to arm. Play the first key
-   to start. After one cycle recording closes automatically and the take repeats.
-   A click before the first note cancels; during a take it finishes early.
-2. Prev returns to PLAY without stopping the loop. Choose another sound, return
-   to the looper, select a different row with up/down, and repeat. Start anywhere
-   in the groove: a take lasts one full cycle even across the downbeat.
-3. Recording on a used row adds notes to its original sound. The keyboard still
-   monitors the live instrument. Hold Prev after a take to undo that pass.
-   **Hold Next to erase the selected track.** Clearing the final track unlocks K2.
+1. Click to arm. The first key starts the clock. **Press the stick or Next to
+   close the loop** where you want it, including any silence at the end.
+   Playback starts immediately. Pressing either before the first key cancels.
+2. The next empty row is selected automatically. Turn K7 to audition patches,
+   or press Prev to leave the looper and change instruments while playback runs.
+   Click to arm again and play anywhere in the cycle. All four tracks share
+   the first take's length and playhead. Record across as many passes as you
+   like; the new notes join playback only when you press the stick or Next.
+3. Up/down selects a row. Recording on a used row layers notes with its original
+   sound, even when the keyboard monitors a different patch. Hold Prev to undo
+   the last take on that row (or the just-recorded take after auto-advance).
+   **Hold Next to clear the selected row.** Only clearing or undoing the last
+   remaining track resets the loop length.
 
-Next stops or restarts all tracks from beat one. Left mutes the selected row,
-right unmutes. The columns show track number, patch, note count, K3 level (%)
-and K4 transpose (±12 semitones). Octave buttons still shift the keyboard.
-Each row holds up to 96 keyboard notes, with three simultaneous playback voices.
-The four parts use independent synths; bus effects and sampler PCM remain shared.
-This is a RAM-only sketchpad: no project save, audio recording or knob automation.
+Outside a take, Next stops or restarts all tracks from the beginning. Left mutes
+the selected track; right unmutes. K1–K4 are direct track levels, K5 changes
+shared speed (50–200%) and K6 transposes the selected track (±12 semitones).
+Octave buttons shift the keyboard. The top line shows elapsed/total time and
+DSP (AMY render time as a percentage of one audio block, not total CPU usage).
+
+Each track holds 192 keyboard notes with three simultaneous playback voices.
+At capacity, new notes are ignored until you finish; the clock keeps running.
+Each new row captures its own synth, EQ, effects and sampler sound when armed.
+This is a RAM-only MIDI sketchpad: no project save, audio bounce or knob automation.
 
 ### 13.3 BLE-MIDI (port of the original `InstrumentBLE.cpp`)
 

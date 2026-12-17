@@ -173,9 +173,10 @@ list(APPEND MICROPY_SOURCE_BOARD
 
 On the experimental MIDI looper branch, keep the physical key tap in
 `cynthia_input.c`, the bus-0 call to `cynthia_loop_tick()` in `amy_connector.c`,
-and the CYNTHIA-only `cynthia_loop_control` and `cynthia_loop_status` bindings in
-`modtulip.c` together. The looper uses AMY's `yield_synth_events` without bus FX;
-it needs no AMY submodule changes.
+and the CYNTHIA-only looper bindings in `modtulip.c` together. Reserve bus 0
+for the keyboard and buses 1–4 for the tracks, with a separate limiter on each.
+The sampler asks `cynthia_loop_preset()` for an unpinned memory-PCM slot.
+No AMY submodule changes are needed.
 
 ### tulip/amyboard/boards/CYNTHIA/mpconfigboard.h
 

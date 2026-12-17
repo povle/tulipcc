@@ -369,7 +369,7 @@ def _menu_knob_mask():
     if _seq_active:
         return 0x003F  # K1..K6: BPM, Len, Div, Gate, Cursor, Velocity
     if _looper.active:
-        return 0x000F  # K1..K4: BPM, bars, track level, transpose
+        return 0x007F  # K1..4 faders, K5 speed, K6 transpose, K7 live patch
     if _local_active:
         rows = _local_rows()
         m = 0x8000     # K16 (idx 15): scroll list
@@ -421,7 +421,9 @@ def _menu_led_overlay(now):
     act_k = _menu_knob_last if (_menu_knob_last >= 0
         and time.ticks_diff(_menu_knob_until, now) > 0) else -1
     nav_mask = 0
-    if _local_active or _settings_active:
+    if _looper.active:
+        nav_mask = 1 << 6
+    elif _local_active or _settings_active:
         nav_mask = 0x8000
     elif _patch_list_active or _menu_active:
         nav_mask = 0x0003
@@ -429,7 +431,9 @@ def _menu_led_overlay(now):
         nav_mask = 0x0001
     buf = _MENU_LED_BUF
     for i in range(16):
-        if seq_bg is not None and seq_bg[i] is not None:
+        if _looper.active and i < 4 and i != act_k:
+            buf[i] = _looper.led(i)
+        elif seq_bg is not None and seq_bg[i] is not None:
             buf[i] = seq_bg[i]
         elif mask & (1 << i):
             if i == act_k:
@@ -467,13 +471,16 @@ def _handle_menu_knob(ch, d, now):
     changed = False
 
     if _looper.active:
-        scale = (120, 8, 100, 24)[ch]
+        scale = (100, 100, 100, 100, 100, 24, 16)[ch]
         n = int(acc * scale)
         if n:
             acc -= n / scale
-            message = _looper.adjust(ch, n)
-            if message:
-                toast(message, 600)
+            if ch == 6:
+                if _looper.armed < 0:
+                    name = next_patch() if n > 0 else prev_patch()
+                    _looper.live = name or _name or "MIDI"
+            else:
+                _looper.adjust(ch, n)
             changed = True
     elif _local_active:
         rows = _local_rows()
@@ -3513,7 +3520,7 @@ def _draw_ui(force=False):
         return
     if _seq_active or _looper.active:
         if _looper.active:
-            _looper.draw(disp)
+            _looper.draw(disp, _menu_knob_last if time.ticks_diff(_menu_knob_until, _last_paint_ms) > 0 else -1)
         else:
             _stepseq.draw_ui(disp)
         if _toast_active():
@@ -4130,6 +4137,7 @@ def open_looper():
     global _local_active
     _local_active = False
     _looper.active = True
+    _looper.live = current_patch_name() or _name or "MIDI"
     _looper.refresh()
     _joy_reset()
     _push_led_levels()
@@ -4145,17 +4153,17 @@ def _handle_loop_button(idx, kind):
         _joy_reset()
         _push_led_levels()
     elif short and idx == 4:
-        message = _looper.record(current_patch_name() or _name or "MIDI")
+        message = _looper.record()
         if message:
             toast(message)
     elif idx == BTN_PATCH_NEXT:
         if short:
-            _looper.command("stop" if _looper.playing or _looper.armed >= 0 else "play")
+            _looper.command("finish" if _looper.armed >= 0 else "stop" if _looper.playing else "play")
         else:
             _looper.command("clear")
             toast(t("seq_cleared"), 600)
     elif idx == BTN_PATCH_PREV:
-        toast(t("loop_undo") if _looper.command("undo") else t("loop_no_undo"), 700)
+        toast(t("loop_undo") if _looper.undo() else t("loop_no_undo"), 700)
     elif idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP) and not _gesture_active("calibrate"):
         before = midi.octave_shift()
         _octave_feedback(before, midi.octave_shift(before + (1 if idx == BTN_OCTAVE_UP else -1)))

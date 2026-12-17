@@ -1254,6 +1254,11 @@ STATIC mp_obj_t tulip_cynthia_loop_control(mp_obj_t action, mp_obj_t track, mp_o
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_3(tulip_cynthia_loop_control_obj, tulip_cynthia_loop_control);
 
+STATIC mp_obj_t tulip_cynthia_loop_preset(void) {
+    return MP_OBJ_NEW_SMALL_INT(cynthia_loop_free_preset());
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_loop_preset_obj, tulip_cynthia_loop_preset);
+
 STATIC mp_obj_t tulip_cynthia_loop_status(void) {
     cynthia_loop_status_t s;
     cynthia_loop_status(&s);
@@ -1261,9 +1266,10 @@ STATIC mp_obj_t tulip_cynthia_loop_status(void) {
     for (int i = 0; i < LOOP_TRACKS; i++) counts[i] = MP_OBJ_NEW_SMALL_INT(s.counts[i]);
     mp_obj_t items[] = {
         mp_obj_new_bool(s.playing), MP_OBJ_NEW_SMALL_INT(s.armed), mp_obj_new_bool(s.recording),
-        MP_OBJ_NEW_SMALL_INT(s.position), MP_OBJ_NEW_SMALL_INT(s.length),
-        MP_OBJ_NEW_SMALL_INT(s.bpm), MP_OBJ_NEW_SMALL_INT(s.muted),
-        mp_obj_new_tuple(LOOP_TRACKS, counts),
+        mp_obj_new_int_from_uint(s.position), mp_obj_new_int_from_uint(s.length),
+        MP_OBJ_NEW_SMALL_INT(s.speed), MP_OBJ_NEW_SMALL_INT(s.muted),
+        mp_obj_new_tuple(LOOP_TRACKS, counts), MP_OBJ_NEW_SMALL_INT(LOOP_NOTES),
+        MP_OBJ_NEW_SMALL_INT(AMY_BLOCK_SIZE), MP_OBJ_NEW_SMALL_INT(AMY_SAMPLE_RATE),
     };
     return mp_obj_new_tuple(MP_ARRAY_SIZE(items), items);
 }
@@ -2616,6 +2622,7 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
 #ifdef CYNTHIA
     { MP_ROM_QSTR(MP_QSTR_cynthia_loop_control), MP_ROM_PTR(&tulip_cynthia_loop_control_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_loop_status), MP_ROM_PTR(&tulip_cynthia_loop_status_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_loop_preset), MP_ROM_PTR(&tulip_cynthia_loop_preset_obj) },
 #endif
     { MP_ROM_QSTR(MP_QSTR_cynthia_i2c_write), MP_ROM_PTR(&tulip_cynthia_i2c_write_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_display_flush), MP_ROM_PTR(&tulip_cynthia_display_flush_obj) },
