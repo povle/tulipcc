@@ -256,29 +256,26 @@ Three modes. A small mode/state manager owns the current mode and routes inputs.
 
 | Input                     | BROWSER (select instrument) | PLAY (sketch running)                              | MENU (editing params/patch)                   |
 | ------------------------- | --------------------------- | -------------------------------------------------- | --------------------------------------------- |
-| Keyboard 28 keys          | — (future: text entry)      | MIDI note on/off → AMY (§6)                        | — (or live preview)                           |
-| Joystick X                | nav left/right              | MIDI pitch bend → AMY                              | adjust highlighted value                      |
-| Joystick Y                | nav up/down                 | MIDI CC1 mod → AMY                                 | scroll list                                   |
-| Joystick button           | short = select/enter        | short = assignable; **LONG = BROWSER**             | short = edit/confirm; **LONG = exit to PLAY** |
-| Octave− / Octave+ buttons | (global)                    | octave shift (§10.1)                               | octave shift                                  |
-| Patch prev / next buttons | (global)                    | patch prev/next (§12); **LONG patch = patch menu** | navigate patch list                           |
-| Pots                      | (optional preview)          | AMY params via external_coef/CC (§9)               | —                                             |
+| Keyboard 28 keys          | play                       | MIDI note on/off → AMY (§6)                        | play; enter notes in Steps or armed Looper |
+| Joystick X / Y            | navigate                   | pitch bend / CC1                                   | change value / choose row |
+| Joystick button           | select                     | click: tools; hold: shortcuts (§13.2d)             | click: select; hold: exit |
+| Octave− / Octave+ buttons | move selection             | octave shift (§10.1)                               | adjust value or page through patches |
+| Patch prev / next buttons | exit / select              | change patch; hold for Save / Patches              | back / contextual action |
+| Pots                      | K1: move                   | AMY params via external_coef/CC (§9)               | numbered controls; other pots stay live |
 | Touch strips              | optional direct-select      | per-sketch (pitch or control)                      | —                                             |
 | NeoPixels                 | highlight selection         | pot-position color or override (§10.2)             | highlight                                     |
 | Display                   | instrument list             | sketch UI / status                                 | param list / patch list                       |
 
 Transitions:
 - **BROWSER → PLAY:** short-press on a highlighted instrument.
-- **PLAY → BROWSER:** long-press joystick button.
-- **PLAY → MENU:** long-press a patch button (opens patch menu) or a configurable menu
-  gesture; MENU → PLAY via long-press joystick or an exit item.
-- MENU is reachable in BROWSER too for global settings (MIDI channel, adc_chip, etc.).
+- **PLAY → BROWSER:** click → Sounds or hold the centred joystick button.
+- **PLAY → MENU:** click the joystick. Prev returns to PLAY from a tool.
+- Global settings are available both in the tool menu and in the browser.
 
 **Long-press detection:** track button GPIO press duration (debounced). Held
 ≥ `LONG_PRESS_MS` (default 800ms) → emit one `long_press` event *at the threshold* (fire
 during the hold for responsiveness); else on release emit `short_press`. A long-press never
-also emits a short-press. **Joystick long-press is always reserved for "back to BROWSER";
-sketches cannot capture it.**
+also emits a short-press. Joystick holds are reserved for system navigation.
 
 Nav from joystick: threshold the 2 analog axes with a deadzone into up/down/left/right;
 simple key-repeat while held for scrolling long lists.
@@ -383,10 +380,9 @@ Hardware:
 | Patch prev | previous patch (§12)                                 | **open save-patch menu**         |
 | Patch next | next patch (§12)                                     | **open patch menu (MENU mode)** |
 
-The instrument browser is entered by a **long press on the joystick button** (§7); inside it,
-the menu is 2 rows x 3 cols of instruments plus a **Settings bar as row 2** (§13.1). Joystick
-Y picks the row (top third / middle / bottom third), X moves within the row, short press
-selects, and a long press always returns to PLAY.
+Open **Sounds** from the tool menu, or hold the centred joystick. Choose Grid
+or List in Settings. Move with the stick, K1 or Octave−/+. Click or press Next
+to select; press Prev to leave without switching instruments.
 
 Octave shift is a firmware-level note offset applied to the keyboard's MIDI note numbers;
 transparent to sketches. Persisted as `octave` in `/user/settings.json` (§13.1) and re-applied
@@ -658,9 +654,10 @@ built-in provider over **AMY's standard patch set**:
   no matter who drives it.
 
 ### 12.3 Patch menu (MENU mode)
-Long-press a patch button → MENU mode showing the patch list (name + number). Joystick
-scrolls, short-press selects (audition immediately), long-press joystick exits. Current patch
-highlighted.
+Choose **Patches** or hold Next. Scroll with K1 or the stick; Octave−/+ jumps
+five entries. Next toggles factory/user banks, or choose a bank with left/right
+or K2. Each bank keeps its position while browsing. Click to load, Prev to
+cancel. Choose **Save** or hold Prev to save a new user patch.
 
 ### 12.4 Persistence
 Current patch index saved to `state.json → patch` (§17). On instrument load, re-select the
@@ -683,22 +680,12 @@ Three features that all live in the same layer (the UI/app plane, not the synth)
 
 ### 13.1 Settings is an app, not a hidden gesture
 
-The menu is **2 rows x 3 cols of instruments + a full-width Settings bar as row 2**
-(`runtime.SETTINGS_ROW`). One joystick walk visits instruments and Settings; a
-short press selects. Settings is *not* a slot after the last instrument: that
-encoding put it at a grid position above row 1, which made it unreachable as
-soon as there were 3+ instruments (found and fixed during implementation). A
-dedicated row is reachable at any instrument count.
+Click → **Settings**. The instrument browser also has a Settings entry, below
+the 2×3 grid or at the end of the list.
 
-Layout: 2 rows x 3 cols of instruments at 42x20 px from y=12, then a
-**full-width bordered Settings bar at y=53..63**. The bar uses the same face as
-the instrument cells (FONT_TENTHINNERGUYS when the label is ASCII and fits,
-else FONT_4X6) and inverts when selected — it has to look selectable, not like a
-caption. Instrument cells prefer FONT_TENTHINNERGUYS for short names and fall
-back to FONT_4X6 only for long or Cyrillic labels.
-
-Rows: Language, MIDI channel, Velocity, Octave, BLE MIDI (toggle), BLE Name,
-BLE Status (read-only), Pots (action), Joystick calibration (action), Back.
+- Page 1: language, browser layout, MIDI channel (1–16), velocity and octave.
+- Page 2: BLE MIDI, name, status, pot display and pot diagnostics.
+- Page 3: joystick calibration and Back. Click to run an action.
 
 **Pots / per-instrument panel.** `pots` in Settings, or **long-press the joystick
 button while the stick is pushed down**, opens a full-panel view of all 16 pots
@@ -822,42 +809,36 @@ There is no axis-only hold timer: moving the joystick alone never opens a menu.
 
 | Input in instrument PLAY | Action |
 |---|---|
-| Short joystick click | Local settings, initially selecting Sequencer |
+| Short joystick click | Tool menu; remembers your last selection |
+| Push joystick RIGHT and hold its click for 800 ms | Open MIDI Looper directly |
 | Push joystick UP and hold its click for 800 ms | Open Sequencer directly |
 | Center joystick and hold its click for 800 ms | Instrument browser |
 | Push joystick DOWN and hold its click for 800 ms | Read-only pots view |
 | Hold Octave− + Octave+ together for 5 s | Calibration |
 
-UP/DOWN are sampled only when the long-click event arrives (`jy > 0.7` /
-`jy < 0.3`). The direct UP shortcut only applies in idle PLAY, not inside menus;
-existing back/exit actions take precedence there. After opening or closing a
-screen, return the joystick to center before navigating. Pitch bend is reset
-on the transition. Patch-button save/list holds and calibration are unchanged.
+**Tool menu.** Move with the stick, K1 or Octave−/+. Click to open Steps,
+Looper, Sounds, Patches, Edit, Save, Knobs or Settings. Unavailable tools are
+marked with a dash and skipped. Next starts/stops the selected sequencer or
+existing loop without entering its editor. Prev or holding the stick returns
+to PLAY. Centre the stick after a hold before navigating.
 
-**Local (per-instrument) settings** — the instrument's own panel, not the global
-one:
-
-| Row | Behaviour |
-|---|---|
-| Sequencer (always first) | opens the step editor without scrolling |
-| Instrument parameters | engine-specific rows, in their original order |
-| Patch | current patch name; stick left/right = prev/next |
-| Knobs | opens the knob-assignment editor |
-| Save patch | opens the save menu |
-| Settings | jumps to the global settings app |
-| Back | leaves |
+**Edit and Settings.** Numbered rows correspond to K1–K5. The assignments
+stay fixed until the page changes. Use K16 or up/down to select a row,
+left/right or Octave−/+ to change it, and Next to cycle pages. In DX7 Edit,
+K15 selects the operator even on later pages. Its number and role are shown
+in the title. Unassigned knobs still control the live sound.
 
 **Sequencer transport and editing.** In the editor, short joystick click starts
 from step 1 or stops and releases sequencer notes. BTN2 (Prev) or long joystick
 click returns to the instrument **without stopping playback**. To stop a
-background pattern, push UP and hold click to return directly, then short-click.
+background pattern, highlight Steps in the tool menu and press Next.
 K1–K6 control BPM, length, division, gate, step cursor, and velocity; their
 direct C synth bindings are suppressed while the editor owns them. K7–K16 still
 control the instrument. Closing restores all synth knob bindings.
 
 Play a key or chord to record the selected step; releasing all keys advances
-the cursor. BTN3 (Next) clears that step and advances; long BTN3 clears the
-pattern. Joystick up/down chooses the parameter bar or either step row;
+the cursor. BTN3 (Next) clears that step and advances. Hold Next, then click
+to clear the pattern, or press Prev to cancel. Up/down chooses the bar or a step row;
 left/right adjusts the selected parameter or moves the step cursor.
 Octave−/+ adjusts the selected parameter on the bar, otherwise keyboard octave.
 The green playhead remains visible on the pot LEDs during background playback.
@@ -875,8 +856,8 @@ and saving preserves other keys in `state.json`.
 
 ### 13.2e Experimental MIDI looper
 
-From PLAY, push **right and hold the joystick click**, or choose **MIDI Looper**
-in local settings. The highlighted empty row shows the live patch after `>`.
+From PLAY, click → **Looper** or push **right and hold the joystick click**.
+The highlighted empty row shows the live patch after `>`.
 
 1. Click to arm. The first key starts the clock. **Press the stick or Next to
    close the loop** where you want it, including any silence at the end.
@@ -889,7 +870,8 @@ in local settings. The highlighted empty row shows the live patch after `>`.
 3. Up/down selects a row. Recording on a used row layers notes with its original
    sound, even when the keyboard monitors a different patch. Hold Prev to undo
    the last take on that row (or the just-recorded take after auto-advance).
-   **Hold Next to clear the selected row.** Only clearing or undoing the last
+   **Hold Next, then click to clear the selected row** (Prev cancels).
+   Only clearing or undoing the last
    remaining track resets the loop length.
 
 Outside a take, Next stops or restarts all tracks from the beginning. Left mutes

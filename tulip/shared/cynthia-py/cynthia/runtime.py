@@ -28,7 +28,7 @@ import sys
 import time
 import tulip
 
-from . import surface, midi, display, i18n, gestures, ble_midi as _ble_mod, stepseq
+from . import surface, midi, display, i18n, gestures, ble_midi as _ble_mod, stepseq, panels
 from .i18n import t
 from .looper import Looper
 
@@ -343,7 +343,7 @@ _looper = Looper()
 # --- Menu-diving direct knob control & LED indicators -----------------------
 # Whenever a menu screen is open, specific endless knobs act directly on that
 # menu's parameters/navigation instead of tweaking synth parameters underneath,
-# and their LEDs light in distinctive magenta/violet so you can tell at a glance
+# and their LEDs light in yellow/amber so you can tell at a glance
 # which knobs are controlling the menu (yellow/amber) vs. live synth (white).
 _MENU_LED_PARAM = (255, 220, 0)    # bright yellow: edits visible menu param row
 _MENU_LED_NAV   = (255, 130, 0)    # warm amber   : scrolls list / switches tab
@@ -370,22 +370,18 @@ def _menu_knob_mask():
         return 0x003F  # K1..K6: BPM, Len, Div, Gate, Cursor, Velocity
     if _looper.active:
         return 0x007F  # K1..4 faders, K5 speed, K6 transpose, K7 live patch
+    if _quick_active:
+        return 1
     if _local_active:
-        rows = _local_rows()
-        m = 0x8000     # K16 (idx 15): scroll list
-        for i in range(5):
-            ri = _local_scroll + i
-            if ri < len(rows) and (rows[ri][1] == "eng" or rows[ri][0] == "patch"):
-                m |= (1 << i)
-        return m
+        n = min(panels.ROWS, _local_count - _page_top(_local_row))
+        return 0x8000 | ((1 << n) - 1) | (0x4000 if _operator_row >= 0 else 0)
     if _settings_active:
-        rows = _settings_rows()
-        m = 0x8000     # K16 (idx 15): scroll list
-        for i in range(5):
-            ri = _settings_scroll + i
-            if ri < len(rows) and rows[ri][1] in ("int", "choice", "toggle"):
-                m |= (1 << i)
-        return m
+        top = _page_top(_settings_row)
+        mask = 0x8000
+        for i in range(min(panels.ROWS, len(_SETTINGS_ROWS) - top)):
+            if _SETTINGS_ROWS[top + i][1] in ("int", "choice", "toggle"):
+                mask |= 1 << i
+        return mask
     if _patch_list_active:
         return 0x0003  # K1: scroll list, K2: Factory/User tab
     if _menu_active:
@@ -425,7 +421,7 @@ def _menu_led_overlay(now):
         nav_mask = 1 << 6
     elif _local_active or _settings_active:
         nav_mask = 0x8000
-    elif _patch_list_active or _menu_active:
+    elif _quick_active or _patch_list_active or _menu_active:
         nav_mask = 0x0003
     elif (_pots_active and _pots_edit) or _pots_debug:
         nav_mask = 0x0001
@@ -453,9 +449,11 @@ def _handle_menu_knob(ch, d, now):
     Returns True if consumed by the menu, False to pass through to the synth.
     """
     global _menu_knob_last, _menu_knob_until
-    global _local_row, _settings_row, _patch_list_cursor, _patch_list_user
-    global _pots_sel, _pot_dbg_sel, _pot_dbg_rate
+    global _local_row, _settings_row
+    global _pot_dbg_sel, _pot_dbg_rate
 
+    if _confirm_clear:
+        return bool(_menu_knob_mask() & (1 << ch))
     if _seq_active:
         if _stepseq.handle_knob(ch, d, now):
             mark_dirty()
@@ -470,7 +468,12 @@ def _handle_menu_knob(ch, d, now):
     consumed = True
     changed = False
 
-    if _looper.active:
+    if _quick_active:
+        n = int(acc * 16)
+        if n:
+            acc -= n / 16
+            _quick_move(n)
+    elif _looper.active:
         scale = (100, 100, 100, 100, 100, 24, 16)[ch]
         n = int(acc * scale)
         if n:
@@ -483,41 +486,29 @@ def _handle_menu_knob(ch, d, now):
                 _looper.adjust(ch, n)
             changed = True
     elif _local_active:
-        rows = _local_rows()
         if ch == 15:
-            step_sz = 1.0 / 14.0
-            n = int(acc / step_sz)
-            if n and rows:
-                acc -= n * step_sz
-                nr = max(0, min(len(rows) - 1, _local_row + n))
-                if nr != _local_row:
-                    _local_row = nr
-                    changed = True
-        elif 0 <= ch < 5:
-            ri = _local_scroll + ch
-            if ri < len(rows):
-                step_sz = 1.0 / 18.0
-                n = int(acc / step_sz)
-                if n:
-                    acc -= n * step_sz
+            n = int(acc * 16)
+            if n:
+                acc -= n / 16
+                _select_editor_row(_local_row + n)
+        else:
+            n = int(acc * 18)
+            if n:
+                acc -= n / 18
+                ri = _operator_row if ch == 14 else _page_top(_local_row) + ch
+                if ch != 14:
                     _local_row = ri
-                    step_dir = 1 if n > 0 else -1
-                    for _ in range(min(abs(n), 8)):
-                        if _local_step_row(ri, step_dir):
-                            changed = True
+                _local_step_row(ri, n)
     elif _settings_active:
-        rows = _settings_rows()
+        rows = _SETTINGS_ROWS
         if ch == 15:
             step_sz = 1.0 / 14.0
             n = int(acc / step_sz)
             if n and rows:
                 acc -= n * step_sz
-                nr = max(0, min(len(rows) - 1, _settings_row + n))
-                if nr != _settings_row:
-                    _settings_row = nr
-                    changed = True
+                _select_editor_row(_settings_row + n)
         elif 0 <= ch < 5:
-            ri = _settings_scroll + ch
+            ri = _page_top(_settings_row) + ch
             if ri < len(rows):
                 key, kind, _lk = rows[ri]
                 step_sz = (1.0 / 40.0) if key == "velocity" else (
@@ -535,28 +526,22 @@ def _handle_menu_knob(ch, d, now):
         if ch == 0:
             step_sz = 1.0 / 24.0
             n = int(acc / step_sz)
-            if n and _patch_list_items:
+            if n:
                 acc -= n * step_sz
-                nc = max(0, min(len(_patch_list_items) - 1, _patch_list_cursor + n))
-                if nc != _patch_list_cursor:
-                    _patch_list_cursor = nc
-                    changed = True
+                _patch_move(n)
         elif ch == 1:
             step_sz = 1.0 / 6.0
             n = int(acc / step_sz)
             if n:
                 acc -= n * step_sz
-                _patch_list_user = not _patch_list_user
-                _patch_list_cursor = 0
-                _rebuild_patch_list()
-                changed = True
+                _switch_bank(n > 0)
     elif _menu_active:
         if ch == 0:
             step_sz = 1.0 / 12.0
             n = int(acc / step_sz)
             if n:
                 acc -= n * step_sz
-                if _menu_move(1 if n > 0 else -1):
+                if _menu_move(n):
                     changed = True
     elif _pots_active and _pots_edit:
         if ch == 0:
@@ -564,17 +549,13 @@ def _handle_menu_knob(ch, d, now):
             n = int(acc / step_sz)
             if n:
                 acc -= n * step_sz
-                ns = max(0, min(15, _pots_sel + n))
-                if ns != _pots_sel:
-                    _pots_sel = ns
-                    changed = True
+                _move_pot(n)
         elif ch == 1:
             step_sz = 1.0 / 16.0
             n = int(acc / step_sz)
             if n:
                 acc -= n * step_sz
-                _knob_map[_pots_sel] = (_knob_map[_pots_sel] + n) % 16
-                changed = True
+                _assign_pot(n)
     elif _pots_debug:
         if ch == 0:
             step_sz = 1.0 / 16.0
@@ -689,7 +670,8 @@ def _apply_knob_deltas(now):
         mark_dirty()
 def _arm_pot_pickup():
     """Re-arm pickup: current pot positions become the do-not-touch baseline."""
-    global _pot_armed, _pot_base, _pot_count
+    global _pot_armed, _pot_base, _pot_count, _user_slot
+    _user_slot = None
     try:
         v = surface.knobs()
         _pot_count = len(v)
@@ -819,6 +801,10 @@ _name = None            # instrument folder name
 _tick = 0
 _running = False
 _patch_provider = None  # §12 provider (engine or sketch-supplied)
+_quick_active = False
+_quick_sel = 0
+_quick_enabled = 0
+_confirm_clear = False
 _menu_active = False
 # One source of truth: the selection index. Row/col/page are derived from it
 # (_menu_sync_from_sel), which is what lets the grid page past 6 instruments.
@@ -879,13 +865,8 @@ def _menu_set_sel(idx):
         new = n - 1
     if new == _menu_sel:
         return False
-    old_page = _menu_page
     _menu_sel = new
     _menu_sync_from_sel()
-    if _menu_page != old_page:
-        # Paging is otherwise invisible on a 2x3 grid with no spare pixels;
-        # say where we landed instead of silently swapping the contents.
-        toast("%d/%d" % (_menu_page + 1, _menu_page_count()), 700)
     return True
 
 
@@ -939,56 +920,16 @@ def _menu_style():
 
 
 def _draw_menu_list(disp):
-    """One-column browser: inverted title bar + 5 rows + scrollbar."""
-    title = t("instruments")
-    disp.fill_rect(0, 0, 128, 10, 1)
-    tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
+    total = _menu_sel_count()
+    top = max(0, min(_menu_sel - 2, total - panels.ROWS))
+    panels.title(disp, t("instruments"), "%d/%d" % (_menu_sel + 1, total))
+    for i in range(top, min(total, top + panels.ROWS)):
+        label, slug = _menu_labels[i] if i < len(_menu_labels) else (t("settings"), None)
+        panels.row(disp, i - top, i == _menu_sel, label, "*" if slug and slug == _name else "")
+    panels.scroll(disp, top, total)
+    panels.hint(disp, t("browser_hint"))
 
-    n = len(_menu_insts)
-    total = n + (1 if _menu_includes_settings else 0)
-    line_h = 10
-    visible = 5
-    start_y = 20
-    sel = _menu_sel
-    top = sel - visible + 1
-    if top < 0:
-        top = 0
-    if top > total - visible:
-        top = total - visible
-    if top < 0:
-        top = 0
 
-    row_w = 124 if total > visible else 128
-    for i in range(visible):
-        idx = top + i
-        if idx >= total:
-            break
-        y = start_y + i * line_h
-        if idx < n:
-            label, slug = _menu_labels[idx] if idx < len(_menu_labels) else ("?", "?")
-            text = disp.fit_text(display.FONT_5X7, label, row_w - 8)
-            is_active = (_name == slug)
-        else:
-            text = t("settings")
-            is_active = False
-        if idx == sel:
-            disp.fill_rect(0, y - 7, row_w, line_h, 1)
-            disp.draw_str(display.FONT_5X7, 3, y, text, 0)
-            if is_active:
-                disp.fill_rect(row_w - 6, y - 4, 3, 3, 0)
-        else:
-            disp.draw_str(display.FONT_5X7, 3, y, text, 1)
-            if is_active:
-                disp.fill_rect(row_w - 6, y - 4, 3, 3, 1)
-
-    if total > visible:
-        track_y, track_h = 12, 50
-        disp.rect(126, track_y, 2, track_h, 1)
-        thumb_h = max(4, (visible * track_h) // total)
-        denom = total - visible
-        off = 0 if denom <= 0 else (top * (track_h - thumb_h)) // denom
-        disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
 def _menu_page_labels():
     """The (label, slug) pairs visible on the current page."""
     base = _menu_page * 6
@@ -1127,6 +1068,8 @@ def play(name):
     _push_led_levels()
     _start_poll()
     _schedule_ble_start()
+    global _toast_text
+    _toast_text = None
 
     pname = current_patch_name()
     print("cynthia: %s ready%s" % (name, (" — patch: " + pname) if pname else ""))
@@ -1278,7 +1221,8 @@ def set_patch(idx):
     # physical knob positions do not immediately overwrite it.
     _arm_pot_pickup()
     _push_led_levels()
-    _draw_ui(force=True)
+    if not _patch_list_active:
+        _draw_ui(force=True)
 
 
 def next_patch():
@@ -1451,7 +1395,7 @@ def _drain_midi_tap():
         return
     _ble = _ble_mod
     ble_on = _ble.is_connected()
-    seq_cap = _seq_active
+    seq_cap = _seq_active and not _confirm_clear
     if not ble_on and not seq_cap:
         # Still drain, otherwise the ring fills and new events are dropped
         # while disconnected; nothing to forward to though.
@@ -1633,7 +1577,7 @@ def _poll_body(tick):
     # and pots screens; sending bend/CC1 while doing that bent the note you were
     # holding and moved the mod wheel every time you scrolled a menu.
     joy = surface.joystick()
-    ui_open = (_menu_active or _settings_active or _save_menu_active
+    ui_open = (_quick_active or _menu_active or _settings_active or _save_menu_active
                or _patch_list_active or _pots_active or _local_active
                or _pots_debug or _seq_active or _looper.active)
     if ui_open:
@@ -1648,8 +1592,18 @@ def _poll_body(tick):
         midi.cc(1, (jy - 0.5) * 254 if jy > 0.5 else 0)
     if joy is not None:
         jx, jy, j_btn = joy
-    # Joystick menu navigation (C++ System.cpp handleInstrumentMenu).
-    if _menu_active:
+    if _confirm_clear:
+        pass  # Freeze selection until the player accepts or cancels.
+    elif _quick_active:
+        if joy is not None:
+            dx, dy = _nav_steps(jx, jy, now)
+            if dy:
+                _quick_move(-dy, vertical=True)
+            elif dx:
+                target = (_quick_sel & ~1) + (1 if dx > 0 else 0)
+                if target != _quick_sel and _quick_enabled & (1 << target):
+                    _quick_move(dx)
+    elif _menu_active:
         if joy is not None:
             _handle_joystick_menu(jx, jy)
     elif _patch_list_active:
@@ -1658,12 +1612,9 @@ def _poll_body(tick):
     elif _save_menu_active:
         if joy is not None:
             _handle_joystick_save_menu(jx, jy)
-    elif _settings_active:
+    elif _settings_active or _local_active:
         if joy is not None:
-            _handle_joystick_settings(jx, jy)
-    elif _local_active:
-        if joy is not None:
-            _handle_joystick_local(jx, jy)
+            _handle_joystick_editor(jx, jy)
     elif _pots_active and _pots_edit:
         if joy is not None:
             _handle_joystick_pots(jx, jy)
@@ -1674,8 +1625,7 @@ def _poll_body(tick):
         if joy is not None:
             _handle_joystick_seq(jx, jy)
     elif _looper.active and joy is not None:
-        dx = _joy_axis(0, jx, now)
-        dy = _joy_axis(1, jy, now)
+        dx, dy = _nav_steps(jx, jy, now)
         if dx or dy:
             _looper.move(dx, dy)
             mark_dirty()
@@ -1859,73 +1809,99 @@ def _joy_reset():
     midi.pitch_bend(0.0)
     midi.cc(1, 0)
 
-def _handle_joystick_menu(jx, jy):
-    """Step the grid cursor: up/down = row, left/right = slot (pages included)."""
-    now = time.ticks_ms()
-    changed = False
-
-    # surface.joystick() reverses Y, so +1 = pushed away = "up".
+def _nav_steps(jx, jy, now, repeat_x=True):
+    # Feed both latches, but a diagonal push must not edit the row it lands on.
     dy = _joy_axis(1, jy, now)
+    dx = _joy_axis(0, jx, now, _JOY_REPEAT_MS if repeat_x else 0)
+    if not dx and not dy:
+        return 0, 0
+    if abs(jy - 0.5) >= abs(jx - 0.5):
+        return 0, dy
+    return dx, 0
+
+
+def _handle_joystick_menu(jx, jy):
+    dx, dy = _nav_steps(jx, jy, time.ticks_ms())
     if dy:
-        if _menu_style() == "list":
-            if _menu_move(-dy):
-                changed = True
-        elif _menu_move_row(-dy):
-            changed = True
-
-    if _menu_style() == "grid":
-        dx = _joy_axis(0, jx, now)
-        if dx and _menu_move(dx):
-            changed = True
-
+        changed = _menu_move(-dy) if _menu_style() == "list" else _menu_move_row(-dy)
+    else:
+        changed = dx and _menu_style() == "grid" and _menu_move(dx)
     if changed:
         mark_dirty()
+
 
 def _handle_joystick_patch_list(jx, jy):
-    """UP/DOWN: scroll the cursor. LEFT/RIGHT: switch [Default] <-> [User].
+    dx, dy = _nav_steps(jx, jy, time.ticks_ms(), False)
+    if dx:
+        _switch_bank(dx > 0)
+    elif dy:
+        _patch_move(-dy)
 
-    Step-based (see _joy_axis): a deflection is one move, held = auto-repeat.
-    """
-    global _patch_list_cursor, _patch_list_user, _patch_list_items
-    now = time.ticks_ms()
-    changed = False
 
-    # Folder switch is edge-only (no repeat): repeating it would flip back and
-    # forth while the stick is held, which is never what the user wants.
-    # Dominant-axis gate: when scrolling vertically (|dy| > |dx|), ignore
-    # accidental horizontal thumb drift so tab-switches never interrupt scroll.
-    # Always update both axes so state timers stay fresh; only act on the
-    # dominant axis (and keep Y active whenever Y is already latched).
-    ax = abs(jx - 0.5)
-    ay = abs(jy - 0.5)
-    dx_raw = _joy_axis(0, jx, now, repeat_ms=0)
-    dy_raw = _joy_axis(1, jy, now)
-    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
-    if dx < 0 and _patch_list_user:
-        _patch_list_user = False
-        _patch_list_cursor = 0
-        _rebuild_patch_list()
-        changed = True
-    elif dx > 0 and not _patch_list_user:
-        _patch_list_user = True
-        _patch_list_cursor = 0
-        _rebuild_patch_list()
-        changed = True
+def _open_quick():
+    global _quick_active, _quick_enabled, _quick_sel, _toast_text
+    _toast_text = None
+    _quick_enabled = 0x87  # Steps, Looper, Sounds, Settings
+    if _name:
+        _quick_enabled |= 1 << 6
+    p = _provider()
+    if p and hasattr(p, "count") and p.count() > 1:
+        _quick_enabled |= 1 << 3
+    if hasattr(_engine, "local_settings_step") and hasattr(_engine, "local_settings_rows"):
+        try:
+            if _engine.local_settings_rows():
+                _quick_enabled |= 1 << 4
+        except Exception as exc:
+            # A sketch's optional editor must not lock the player out of Sounds.
+            print("cynthia: editor unavailable:", exc)
+    if _engine and hasattr(_engine, "save_patch_state"):
+        _quick_enabled |= (1 << 5) | (1 << 3)
+    if not _quick_enabled & (1 << _quick_sel):
+        _quick_sel = 2
+    _looper.refresh()
+    _quick_active = True
+    _joy_reset()
+    _draw_ui(force=True)
 
-    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
-    count = len(_patch_list_items)
-    if dy and count > 0:
-        # Match every other list screen: stick UP (+1) moves cursor up (-1).
-        new_cur = _patch_list_cursor - dy
-        if new_cur < 0:
-            new_cur = 0
-        elif new_cur > count - 1:
-            new_cur = count - 1
-        if new_cur != _patch_list_cursor:
-            _patch_list_cursor = new_cur
-            changed = True
-    if changed:
-        mark_dirty()
+
+def _quick_move(delta, vertical=False):
+    global _quick_sel
+    step = 1 if delta > 0 else -1
+    if vertical:
+        step *= 2
+    for _ in range(min(8, abs(delta))):
+        for _ in range(8):
+            _quick_sel = (_quick_sel + step) % 8
+            if _quick_enabled & (1 << _quick_sel):
+                break
+    mark_dirty()
+
+
+def _quick_button(idx, kind):
+    global _quick_active
+    if (idx == BTN_PATCH_PREV and kind == "short_press") or (idx == 4 and kind == "long_press"):
+        _quick_active = False
+        _joy_reset()
+        _draw_ui(force=True)
+    elif kind == "short_press":
+        if idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
+            _quick_move(1 if idx == BTN_OCTAVE_UP else -1)
+        elif idx == BTN_PATCH_NEXT and _quick_sel == 0:
+            _stepseq.toggle_play()
+            _push_led_levels()
+            mark_dirty()
+        elif idx == BTN_PATCH_NEXT and _quick_sel == 1 and _looper.length:
+            _looper.command("stop" if _looper.playing else "play")
+            mark_dirty()
+        elif idx in (4, BTN_PATCH_NEXT):
+            _quick_active = False
+            (open_sequencer, open_looper, open_menu, _toggle_patch_list,
+             open_local_settings, _open_save_menu, _edit_knobs, open_settings)[_quick_sel]()
+
+
+def _edit_knobs():
+    open_pots(edit=True)
+
 
 def _octave_feedback(before, after):
     """Repaint header for the new octave (no center toast popup)."""
@@ -1934,20 +1910,44 @@ def _octave_feedback(before, after):
     print("cynthia: octave", after)
 
 def _handle_event(ev):
-    global _menu_active, _menu_row, _menu_col, _menu_insts, _menu_last_sel
-    global _patch_list_active, _patch_list_cursor, _patch_list_user
-    global _save_menu_active, _save_menu_save_selected, _pot_dbg_sel
+    global _menu_active, _menu_last_sel, _confirm_clear
+    global _save_menu_active
     if not ev:
         return
 
     if ev[0] == "button":
         _, idx, kind = ev
+        short = kind == "short_press"
+        back = (short and idx == BTN_PATCH_PREV) or (idx == 4 and kind == "long_press")
+        if _confirm_clear:
+            if short and idx == 4:
+                if _looper.active:
+                    _looper.command("clear")
+                else:
+                    _stepseq.clear_all()
+                toast(t("seq_cleared"), 600)
+                _push_led_levels()
+            _confirm_clear = False
+            _joy_reset()
+            _draw_ui(force=True)
+            return
+        if _quick_active:
+            _quick_button(idx, kind)
+            return
         if _pots_active:
-            # Any button leaves the pots screen (edit mode saves first).
-            close_pots()
+            if back or (short and idx == 4):
+                close_pots()
+            elif short and _pots_edit and idx == BTN_PATCH_NEXT:
+                _move_pot(panels.ROWS)
+            elif short and _pots_edit and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
+                _assign_pot(-1 if idx == BTN_OCTAVE_DOWN else 1)
             return
         if _pots_debug:
-            if kind == "short_press" and idx == 4:
+            if back:
+                global _pot_dbg_back
+                _pot_dbg_back = None
+                close_pot_debug()
+            elif kind == "short_press" and idx == 4:
                 drv = _pot_driver()
                 if drv is not None and not drv.scan_enabled():
                     # Stopped: the click steps the scan instead of leaving, so
@@ -1956,8 +1956,8 @@ def _handle_event(ev):
                     _draw_ui(force=True)
                 else:
                     close_pot_debug()
-            elif kind == "short_press" and idx in (BTN_PATCH_PREV, BTN_PATCH_NEXT):
-                # Patch buttons tune the mux settle time; the stick already owns
+            elif short and idx == BTN_PATCH_NEXT:
+                # Next tunes the mux settle time; the stick already owns
                 # pot selection and scan rate.
                 _cycle_pot_settle()
                 _draw_ui(force=True)
@@ -1967,17 +1967,26 @@ def _handle_event(ev):
                 _cycle_pot_baud()
                 _draw_ui(force=True)
             return
-        if _local_active:
-            if kind == "short_press" and idx == 4:
-                _local_activate()
-            elif kind == "short_press" and idx == BTN_PATCH_PREV:
-                close_local_settings()
-            elif kind == "long_press" and idx == 4:
-                close_local_settings()
-            elif kind == "short_press" and idx == BTN_OCTAVE_DOWN:
-                _local_step_current(-1)
-            elif kind == "short_press" and idx == BTN_OCTAVE_UP:
-                _local_step_current(1)
+        if _local_active or _settings_active:
+            if back:
+                if _local_active:
+                    close_local_settings()
+                else:
+                    close_settings()
+            elif short and idx == BTN_PATCH_NEXT:
+                row = _local_row if _local_active else _settings_row
+                total = _local_count if _local_active else len(_SETTINGS_ROWS)
+                top = _page_top(row) + panels.ROWS
+                _select_editor_row(top if top < total else 0)
+            elif short and idx in (4, BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
+                _edit_value(-1 if idx == BTN_OCTAVE_DOWN else 1, idx == 4)
+            return
+        if kind == "long_press" and idx == BTN_PATCH_NEXT and (_seq_active or _looper.active):
+            if _seq_active or _looper.counts[_looper.track]:
+                if _seq_active:
+                    _stepseq.reset_rec_state()
+                _confirm_clear = True
+                _draw_ui(force=True)
             return
         if _looper.active:
             _handle_loop_button(idx, kind)
@@ -1987,17 +1996,10 @@ def _handle_event(ev):
                 _stepseq.toggle_play()
                 _push_led_levels()
                 _draw_ui(force=True)
-            elif kind == "long_press" and idx == 4:
-                close_sequencer()
-            elif kind == "short_press" and idx == BTN_PATCH_PREV:
+            elif back:
                 close_sequencer()
             elif kind == "short_press" and idx == BTN_PATCH_NEXT:
                 _stepseq.clear_step(advance=True)
-                _push_led_levels()
-                _draw_ui(force=True)
-            elif kind == "long_press" and idx == BTN_PATCH_NEXT:
-                _stepseq.clear_all()
-                toast(t("seq_cleared"), 700)
                 _push_led_levels()
                 _draw_ui(force=True)
             elif kind in ("short_press", "long_press") and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
@@ -2013,9 +2015,7 @@ def _handle_event(ev):
                     now_oct = midi.octave_shift(before + delta)
                     _octave_feedback(before, now_oct)
             return
-        # unused), so a hold was silently doing NOTHING — which reads as "the
-        # button randomly doesn't work" whenever a press ran a little past the
-        # 800ms threshold. Demote it to a normal press.
+        # A slightly long octave press still shifts once.
         if kind == "long_press" and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
             # ...unless the 5s calibration chord is in progress, in which case
             # both octave buttons are held on purpose and must not shift octaves.
@@ -2038,18 +2038,10 @@ def _handle_event(ev):
                     if joy[0] > 0.7:
                         open_looper()
                         return
-            if _pots_debug:
-                close_pot_debug()
-            elif _local_active:
-                close_local_settings()
-            elif _pots_active:
-                close_pots()
-            elif _save_menu_active:
+            if _save_menu_active:
                 _close_save_menu()
             elif _patch_list_active:
                 _toggle_patch_list()
-            elif _settings_active:
-                close_settings()
             elif _menu_active:
                 close_menu()
             else:
@@ -2057,8 +2049,10 @@ def _handle_event(ev):
             return
 
         if _menu_active:
-            if kind == "short_press" and idx == 4:
-                # Joystick button short press = select instrument.
+            if back:
+                close_menu()
+                return
+            if short and idx in (4, BTN_PATCH_NEXT):
                 idx_sel = _menu_selected_index()
                 if idx_sel is None:
                     # Empty grid cell: say so instead of silently doing nothing.
@@ -2074,102 +2068,36 @@ def _handle_event(ev):
                     _menu_last_sel = idx_sel
                     print("cynthia: selecting %s..." % name)
                     _menu_active = False
+                    _joy_reset()
                     play(name)
                 return
-            if kind == "short_press":
-                if _menu_style() == "list":
-                    step = -1 if idx in (BTN_OCTAVE_DOWN, BTN_PATCH_PREV) else 1
-                    if _menu_move(step):
-                        _draw_ui(force=True)
-                elif idx == BTN_OCTAVE_DOWN:
-                    if _menu_move(-1):
-                        _draw_ui(force=True)
-                elif idx == BTN_OCTAVE_UP:
-                    if _menu_move(1):
-                        _draw_ui(force=True)
-                elif idx == BTN_PATCH_PREV:
-                    if _menu_move_row(-1):
-                        _draw_ui(force=True)
-                elif idx == BTN_PATCH_NEXT:
-                    if _menu_move_row(1):
-                        _draw_ui(force=True)
+            if short and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
+                if _menu_move(-1 if idx == BTN_OCTAVE_DOWN else 1):
+                    mark_dirty()
             return
 
         if _save_menu_active:
-            if kind == "short_press" and idx == 4:
-                # Joystick click confirms (C++ saveMenuReadyToConfirm && joyClicked)
-                if _save_menu_save_selected:
-                    sname = _engine.get_patch_name() if _engine and hasattr(_engine, "get_patch_name") else None
-                    new_idx = _do_save_current_patch()
-                    _save_menu_active = False
-                    if new_idx is not None:
-                        # C++ switches to the User folder showing the new patch.
-                        _patch_list_active = True
-                        _patch_list_user = True
-                        _rebuild_patch_list()
-                        _patch_list_cursor = len(_patch_list_items) - 1
-                        if _patch_list_cursor < 0:
-                            _patch_list_cursor = 0
-                    _draw_ui(force=True)
-                else:
-                    _close_save_menu()
-                return
-            if kind == "short_press" and idx == BTN_PATCH_PREV:
-                # C++: short-press button 2 cancels a nav state.
+            if back or (short and idx == 4 and not _save_menu_save_selected):
                 _close_save_menu()
-                return
+            elif short and idx == 4:
+                if _do_save_current_patch() is not None:
+                    _save_menu_active = False
+                    _joy_reset()
+                else:
+                    toast(t("cal_save_failed"))
+                _draw_ui(force=True)
             return
 
-        if _settings_active:
-            if kind == "short_press" and idx == 4:
-                # Joystick click: activate Back / Action / Toggle / Choice so
-                # every row is operable with the click button too.
-                rows = _settings_rows()
-                if 0 <= _settings_row < len(rows):
-                    key, skind, _lk = rows[_settings_row]
-                    if skind == "back":
-                        close_settings()
-                    elif skind in ("toggle", "choice", "action"):
-                        _settings_step(key, skind, 1)
-                        if _settings_active:
-                            _draw_ui(force=True)
-                return
-            if kind == "short_press" and idx == BTN_PATCH_PREV:
-                close_settings()
-                return
-            if kind == "short_press" and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
-                rows = _settings_rows()
-                if 0 <= _settings_row < len(rows):
-                    key, skind, _lk = rows[_settings_row]
-                    if skind != "back":
-                        _settings_step(key, skind, -1 if idx == BTN_OCTAVE_DOWN else 1)
-                        if _settings_active:
-                            _draw_ui(force=True)
-                return
-            return
         if _patch_list_active:
-            if kind == "short_press" and idx == 4:
-                # Joystick click = select patch
-                _select_current_patch_list_item()
-                _patch_list_active = False
-                _draw_ui(force=True)
-                return
-            if kind == "short_press":
-                if idx == BTN_PATCH_PREV:
-                    _patch_list_active = False
-                    _draw_ui(force=True)
-                elif idx == BTN_PATCH_NEXT:
-                    # Toggle Factory / User tab quickly with Next button too
-                    _patch_list_user = not _patch_list_user
-                    _patch_list_cursor = 0
-                    _rebuild_patch_list()
-                    _draw_ui(force=True)
-                elif idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
-                    count = len(_patch_list_items)
-                    if count > 0:
-                        step = -1 if idx == BTN_OCTAVE_DOWN else 1
-                        _patch_list_cursor = max(0, min(count - 1, _patch_list_cursor + step))
-                        _draw_ui(force=True)
+            if back:
+                _toggle_patch_list()
+            elif short and idx == 4:
+                if _select_current_patch_list_item():
+                    _toggle_patch_list()
+            elif short and idx == BTN_PATCH_NEXT:
+                _switch_bank(not _patch_list_user)
+            elif short and idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP):
+                _patch_move(-panels.ROWS if idx == BTN_OCTAVE_DOWN else panels.ROWS)
             return
 
         # Not in menu: route button to normal functions.
@@ -2180,10 +2108,8 @@ def _handle_event(ev):
                     and _engine.handles_button(idx, kind):
                 return
             if idx == BTN_PATCH_PREV:
-                if _engine is None:
-                    print("cynthia: no instrument loaded — nothing to save")
-                elif not hasattr(_engine, "save_patch_state"):
-                    print("cynthia: %s cannot save patches" % type(_engine).__name__)
+                if not hasattr(_engine, "save_patch_state"):
+                    toast(t("cannot_save"))
                 else:
                     _open_save_menu()
             elif idx == BTN_PATCH_NEXT:
@@ -2192,10 +2118,7 @@ def _handle_event(ev):
         if kind != "short_press":
             return
         if idx == 4:
-            # Short joystick click in PLAY opens this instrument's settings
-            # (DX7 operator editor, Juno chorus/noise/VCF/VCA, Sampler rec/loop,
-            # knob map, save). Much cleaner than holding stick down.
-            open_local_settings()
+            _open_quick()
         elif idx == BTN_OCTAVE_DOWN:
             before = midi.octave_shift()
             now_oct = midi.octave_shift(before - 1)
@@ -2222,34 +2145,20 @@ def _handle_event(ev):
 
 _settings_active = False
 _settings_row = 0
-_settings_scroll = 0
-
-
-def _settings_rows():
-    """The rows the settings screen shows, in display order.
-
-    (key, kind) where kind says how to render and step the value:
-      "choice"  - cycles through `choices`
-      "int"     - stepped numerically within [lo, hi]
-      "toggle"  - Off/On
-      "back"    - leaves the screen
-    """
-    # (settings.json key, kind, i18n label key) — the three differ for
-    # "locale" (stored key) vs "language" (label), so keep them explicit.
-    return [
-        ("locale", "choice", "language"),
-        ("menu_style", "choice", "menu_style"),
-        ("midi_channel", "int", "midi_channel"),
-        ("velocity", "int", "velocity"),
-        ("octave", "int", "octave"),
-        ("ble_midi_enabled", "toggle", "ble_midi"),
-        ("ble_name", "choice", "ble_name"),
-        ("ble_status", "info", "ble_status"),
-        ("pots", "action", "pots"),
-        ("pot_debug", "action", "pot_debug"),
-        ("calibrate", "action", "calibrate"),
-        ("back", "back", "back"),
-    ]
+_SETTINGS_ROWS = (
+    ("locale", "choice", "language"),
+    ("menu_style", "choice", "menu_style"),
+    ("midi_channel", "int", "midi_channel"),
+    ("velocity", "int", "velocity"),
+    ("octave", "int", "octave"),
+    ("ble_midi_enabled", "toggle", "ble_midi"),
+    ("ble_name", "choice", "ble_name"),
+    ("ble_status", "info", "ble_status"),
+    ("pots", "action", "pots"),
+    ("pot_debug", "action", "pot_debug"),
+    ("calibrate", "action", "calibrate"),
+    ("back", "back", "back"),
+)
 
 
 # How each row is presented and what its value cycles through.
@@ -2267,24 +2176,20 @@ _SETTINGS_RANGE = {
 
 def open_settings():
     """Enter the settings app (BROWSER -> SETTINGS)."""
-    global _settings_active, _settings_row, _settings_scroll
+    global _settings_active
     from . import settings as _settings
     _settings.reload()          # pick up hand edits made over the REPL
     _settings_active = True
     _joy_reset()
-    _settings_row = 0
-    _settings_scroll = 0
     _draw_ui(force=True)
 
 
 def close_settings():
     global _settings_active
     _settings_active = False
-    try:
-        from . import settings as _settings
-        _settings.flush()
-    except Exception:
-        pass
+    from . import settings as _settings
+    if not _settings.flush():
+        toast(t("cal_save_failed"))
     _joy_reset()
     _draw_ui(force=True)
 
@@ -2315,13 +2220,11 @@ def settings_value_text(key, value):
         return t("view_list") if value == "list" else t("view_grid")
     if key == "ble_midi_enabled":
         return t("ble_on") if value else t("ble_off")
+    if key == "midi_channel":
+        return str(int(value) + 1)
     if key == "octave":
         return "%+d" % int(value)
     return str(value)
-
-
-def _settings_label(label_key):
-    return t(label_key)
 
 
 def _settings_step(key, kind, delta):
@@ -2395,98 +2298,65 @@ def _settings_step(key, kind, delta):
 
 
 def _draw_settings_ui(disp):
-    """Global Settings: inverted title bar + 5 rows (10px) + clean scrollbar."""
-    rows = _settings_rows()
-    title = t("settings_title")
-    disp.fill_rect(0, 0, 128, 10, 1)
-    tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
-
-    line_h = 10
-    visible = 5
-    start_y = 20
-    global _settings_scroll
-    if _settings_row < _settings_scroll:
-        _settings_scroll = _settings_row
-    elif _settings_row >= _settings_scroll + visible:
-        _settings_scroll = _settings_row - visible + 1
-
-    total = len(rows)
-    row_w = 124 if total > visible else 128
-    from . import settings as _settings
-    for i in range(visible):
-        ri = _settings_scroll + i
-        if ri >= total:
-            break
-        key, kind, label_key = rows[ri]
-        y = start_y + i * line_h
-        sel = (ri == _settings_row)
-
-        is_edit = kind in ("int", "choice", "toggle")
-        k_pfx = "%d:" % (i + 1) if is_edit else ""
-        if kind in ("back", "action"):
-            val = ">" if kind == "action" else ""
-            lbl_max = row_w - (12 if val else 6)
+    from . import settings
+    top = _page_top(_settings_row)
+    panels.page(disp, t("settings_title"), top, len(_SETTINGS_ROWS))
+    for ri in range(top, min(len(_SETTINGS_ROWS), top + panels.ROWS)):
+        key, kind, label = _SETTINGS_ROWS[ri]
+        number = ""
+        if kind == "action":
+            value = ">"
+        elif kind == "back":
+            value = ""
         else:
-            raw_val = settings_value_text(key, _settings.get(key))
-            val = disp.fit_text(display.FONT_5X7, raw_val, 50)
-            if sel and is_edit:
-                cand = "<" + val + ">"
-                if disp.str_width(display.FONT_5X7, cand) <= 56:
-                    val = cand
-            vw_r = disp.str_width(display.FONT_5X7, val)
-            lbl_max = max(44, row_w - vw_r - 8)
+            value = settings_value_text(key, settings.get(key))
+            if kind != "info":
+                number = str(ri - top + 1)
+        panels.row(disp, ri - top, ri == _settings_row, t(label), value, number)
 
-        label = disp.fit_text(display.FONT_5X7, k_pfx + _settings_label(label_key), lbl_max)
-        vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val) if val else (row_w - 2)
 
-        if sel:
-            disp.fill_rect(0, y - 7, row_w, line_h, 1)
-            disp.draw_str(display.FONT_5X7, 2, y, label, 0)
-            if val:
-                disp.draw_str(display.FONT_5X7, vx, y, val, 0)
-        else:
-            disp.draw_str(display.FONT_5X7, 2, y, label, 1)
-            if val:
-                disp.draw_str(display.FONT_5X7, vx, y, val, 1)
-    if total > visible:
-        track_y, track_h = 12, 50
-        disp.rect(126, track_y, 2, track_h, 1)
-        thumb_h = max(4, (visible * track_h) // total)
-        denom = total - visible
-        off = 0 if denom <= 0 else (_settings_scroll * (track_h - thumb_h)) // denom
-        disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
-def _handle_joystick_settings(jx, jy):
-    """Vertical = move between rows; horizontal = step the value."""
-    global _settings_row
-    now = time.ticks_ms()
-    rows = _settings_rows()
-    changed = False
+def _page_top(row):
+    return row - row % panels.ROWS
 
-    ax = abs(jx - 0.5)
-    ay = abs(jy - 0.5)
-    dy_raw = _joy_axis(1, jy, now)
-    dx_raw = _joy_axis(0, jx, now)
-    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
-    if dy:
-        new_row = _settings_row - dy
-        if new_row < 0:
-            new_row = 0
-        elif new_row > len(rows) - 1:
-            new_row = len(rows) - 1
-        if new_row != _settings_row:
-            _settings_row = new_row
-            changed = True
 
-    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
-    if dx and 0 <= _settings_row < len(rows):
-        key, kind, _lk = rows[_settings_row]
-        if kind != "back":
-            _settings_step(key, kind, dx)
-            changed = True
+def _select_editor_row(row):
+    global _settings_row, _local_row
+    current = _local_row if _local_active else _settings_row
+    count = _local_count if _local_active else len(_SETTINGS_ROWS)
+    row = max(0, min(count - 1, row))
+    if row == current:
+        return
+    if _local_active:
+        _local_row = row
+    else:
+        _settings_row = row
+    if _page_top(current) != _page_top(row):
+        # A partial turn on the previous page must not edit the new row.
+        for i in range(panels.ROWS):
+            _menu_knob_acc[i] = 0.0
+        _sync_bind_suppress()
+    mark_dirty()
 
-    if changed:
+
+def _edit_value(delta, click=False):
+    if _local_active:
+        _local_step_row(_local_row, delta)
+        return
+    key, kind, label = _SETTINGS_ROWS[_settings_row]
+    if kind == "back" and click:
+        close_settings()
+    elif kind in ("int", "toggle", "choice") or (kind == "action" and click):
+        _settings_step(key, kind, delta)
         mark_dirty()
+
+
+def _handle_joystick_editor(jx, jy):
+    dx, dy = _nav_steps(jx, jy, time.ticks_ms())
+    if dy:
+        _select_editor_row((_local_row if _local_active else _settings_row) - dy)
+    elif dx:
+        _edit_value(dx)
+
 
 # --- Pots app --------------------------------------------------------------
 # 16 physical pots, no on-screen map: the only way to learn which knob is
@@ -3144,10 +3014,9 @@ def _handle_joystick_pot_debug(jx, jy):
 
 
 def open_pots(edit=False):
-    global _pots_active, _pots_edit, _pots_sel
+    global _pots_active, _pots_edit
     _pots_active = True
     _pots_edit = edit
-    _pots_sel = 0
     _joy_reset()
     _draw_ui(force=True)
 
@@ -3155,7 +3024,8 @@ def open_pots(edit=False):
 def close_pots():
     global _pots_active, _pots_edit
     if _pots_edit:
-        _save_knob_map()
+        if not _save_knob_map():
+            toast(t("cal_save_failed"))
         # Reassigning pots changes which parameter each virtual position points
         # at, so re-seed from the new targets (no snap on the next turn).
         _seed_pot_positions()
@@ -3179,89 +3049,39 @@ def _param_name(ch):
 
 
 def _draw_pots_edit(disp):
-    """Assignment editor: physical pot -> engine parameter channel."""
-    title = t("knob_map")
-    disp.fill_rect(0, 0, 128, 10, 1)
-    tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
+    top = max(0, min(_pots_sel - 2, 16 - panels.ROWS))
+    panels.title(disp, t("knob_map"), "%d/16" % (_pots_sel + 1))
+    for i in range(top, top + panels.ROWS):
+        panels.row(disp, i - top, i == _pots_sel, "K%02d" % (i + 1), _param_name(_knob_map[i]))
+    panels.scroll(disp, top, 16)
+    panels.hint(disp, t("map_hint"))
 
-    line_h = 10
-    visible = 5
-    total = 16
-    top = _pots_sel - visible + 1
-    if top < 0:
-        top = 0
-    if top > total - visible:
-        top = total - visible
 
-    for i in range(visible):
-        idx = top + i
-        if idx >= total:
-            break
-        row_y = 12 + i * line_h
-        target = _knob_map[idx] if idx < len(_knob_map) else idx
-        left = "P%02d" % (idx + 1)
-        right = disp.fit_text(display.FONT_5X7, _param_name(target), 94)
-        rx = 122 - disp.str_width(display.FONT_5X7, right)
-        if idx == _pots_sel:
-            disp.fill_rect(0, row_y, 124, line_h, 1)
-            disp.draw_str(display.FONT_5X7, 2, row_y + 8, left, 0)
-            disp.draw_str(display.FONT_5X7, max(26, rx), row_y + 8, right, 0)
-        else:
-            disp.draw_str(display.FONT_5X7, 2, row_y + 8, left, 1)
-            disp.draw_str(display.FONT_5X7, max(26, rx), row_y + 8, right, 1)
+def _move_pot(delta):
+    global _pots_sel
+    _pots_sel = max(0, min(15, _pots_sel + delta))
+    mark_dirty()
 
-    if total > visible:
-        track_y, track_h = 12, 50
-        disp.rect(126, track_y, 2, track_h, 1)
-        thumb_h = max(4, (visible * track_h) // total)
-        denom = total - visible
-        off = 0 if denom <= 0 else (top * (track_h - thumb_h)) // denom
-        disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
+
+def _assign_pot(delta):
+    _knob_map[_pots_sel] = (_knob_map[_pots_sel] + delta) % 16
+    mark_dirty()
+
 
 def _handle_joystick_pots(jx, jy):
-    """Edit mode: up/down select a pot, left/right change its target."""
-    global _pots_sel
-    now = time.ticks_ms()
-    changed = False
-
-    ax = abs(jx - 0.5)
-    ay = abs(jy - 0.5)
-    dy_raw = _joy_axis(1, jy, now)
-    dx_raw = _joy_axis(0, jx, now)
-    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
+    dx, dy = _nav_steps(jx, jy, time.ticks_ms())
     if dy:
-        new_sel = _pots_sel - dy
-        if new_sel < 0:
-            new_sel = 0
-        elif new_sel > 15:
-            new_sel = 15
-        if new_sel != _pots_sel:
-            _pots_sel = new_sel
-            changed = True
+        _move_pot(-dy)
+    elif dx:
+        _assign_pot(dx)
 
-    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
-    if dx:
-        tgt = (_knob_map[_pots_sel] + dx) % 16
-        _knob_map[_pots_sel] = tgt
-        changed = True
-
-    if changed:
-        mark_dirty()
 
 def is_pots_active():
     return _pots_active
 
 
 def _draw_pots_ui(disp):
-    # Inverted title bar matching all other full-panel screens.
-    title = t("pots").upper()
-    inst = (_name_label or _name or "CYNTHIA").upper()
-    disp.fill_rect(0, 0, 128, 10, 1)
-    left = disp.fit_text(display.FONT_5X7, inst, 74)
-    disp.draw_str(display.FONT_5X7, 2, 8, left, 0)
-    tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, 126 - tw, 8, title, 0)
+    panels.title(disp, _name_label or _name or "CYNTHIA", t("pots"))
 
     kn = surface.knobs()
     n = min(16, len(kn))
@@ -3302,7 +3122,8 @@ def _draw_pots_ui(disp):
 
 _patch_list_active = False
 _patch_list_cursor = 0
-_patch_list_scroll = 0
+_bank_positions = [0, 0]
+_user_slot = None
 _patch_list_user = False       # False = ROM patches, True = user patches
 _patch_list_items = []          # [(idx, name), ...]
 _save_menu_active = False
@@ -3326,40 +3147,77 @@ def _close_save_menu():
 
 
 def _toggle_patch_list():
-    """Toggle patch-list overlay (C++ PATCH_NAV_LIST mode)."""
-    global _patch_list_active, _patch_list_cursor, _patch_list_user, _patch_list_items
+    global _patch_list_active, _patch_list_user, _patch_list_items, _patch_list_cursor
     _patch_list_active = not _patch_list_active
-    _joy_reset()
     if _patch_list_active:
-        # C++ seeds the cursor from the active patch index / folder.
-        _patch_list_user = False
-        _patch_list_cursor = _engine.current() if _engine and hasattr(_engine, "current") else 0
+        p = _provider()
+        _bank_positions[0] = p.current() if hasattr(p, "current") else 0
+        _bank_positions[1] = 0
+        _patch_list_user = _user_slot is not None
         _rebuild_patch_list()
-        if _patch_list_cursor >= len(_patch_list_items):
-            _patch_list_cursor = 0
+        if _patch_list_user:
+            for i, item in enumerate(_patch_list_items):
+                if item[0] == _user_slot:
+                    _patch_list_cursor = i
+                    break
+    else:
+        _patch_list_items = []
+    _joy_reset()
     _draw_ui(force=True)
 
 
 def _rebuild_patch_list():
-    global _patch_list_items, _patch_list_user
-    import os
+    global _patch_list_items, _patch_list_cursor
     if _patch_list_user:
         _patch_list_items = list_user_patches(_name) if _name else []
     else:
-        n = _engine.count() if _engine and hasattr(_engine, "count") else 0
-        _patch_list_items = [(i, _engine.name(i)) for i in range(n)] if _engine else []
+        p = _provider()
+        _patch_list_items = [(i, p.name(i)) for i in range(p.count())] if hasattr(p, "count") else []
+    _patch_list_cursor = max(0, min(_bank_positions[_patch_list_user], len(_patch_list_items) - 1))
+
+
+def _switch_bank(user):
+    global _patch_list_user
+    if user != _patch_list_user:
+        _bank_positions[_patch_list_user] = _patch_list_cursor
+        _patch_list_user = user
+        _rebuild_patch_list()
+        mark_dirty()
+
+
+def _patch_move(delta):
+    global _patch_list_cursor
+    new = max(0, min(len(_patch_list_items) - 1, _patch_list_cursor + delta))
+    if new != _patch_list_cursor:
+        _patch_list_cursor = new
+        mark_dirty()
 
 
 def _do_save_current_patch():
     """Save the current instrument patch as a new user patch slot."""
     if _engine is None or _name is None:
         return None
-    idx = count_user_patches(_name)
+    global _user_slot
+    # Count is not a free slot if a patch was deleted. Don't overwrite a later
+    # slot, even if its JSON isn't readable enough to appear in the browser.
+    import os
+    try:
+        files = os.listdir(_patches_dir(_name))
+    except OSError:
+        files = ()
+    idx = 0
+    for name in files:
+        if name.endswith(".json"):
+            try:
+                idx = max(idx, int(name[:-5]) + 1)
+            except ValueError:
+                continue
     state = _engine.save_patch_state()
     pname = _engine.get_patch_name() if hasattr(_engine, "get_patch_name") else "Patch %d" % idx
     if save_patch(_name, idx, pname, state):
         print("cynthia: patch saved as %s/%d.json (%s)" % (_name, idx, pname))
-        toast(t("saved"), 1200)
+        _user_slot = idx
+        toast("%s  %03d" % (t("saved"), idx + 1), 800)
         return idx
     print("cynthia: save failed")
     return None
@@ -3377,7 +3235,8 @@ def _draw_save_menu_ui(disp):
     lw = disp.str_width(display.FONT_5X7, line)
     disp.draw_str(display.FONT_5X7, max(2, (128 - lw) // 2), 26, line, 1)
 
-    btn_y, btn_w, btn_h = 40, 52, 16
+    panels.hint(disp, t("save_hint"))
+    btn_y, btn_w, btn_h = 35, 52, 16
     btn_gap = (128 - 2 * btn_w) // 3
 
     save_lbl = disp.fit_text(display.FONT_5X7, t("save"), btn_w - 4)
@@ -3414,82 +3273,45 @@ def _handle_joystick_save_menu(jx, jy):
 
 
 def _select_current_patch_list_item():
-    """Load the patch under the patch list cursor."""
-    if not _patch_list_items or _patch_list_cursor >= len(_patch_list_items):
-        return
+    global _user_slot
+    if not _patch_list_items:
+        return False
     idx, name = _patch_list_items[_patch_list_cursor]
     if _patch_list_user:
-        if _name and _engine and hasattr(_engine, "load_patch_state"):
-            data = load_patch(_name, idx)
-            if data and "state" in data:
-                _engine.load_patch_state(data["state"])
-                _arm_pot_pickup()
-                _push_led_levels()
-                print("cynthia: loaded user patch %d (%s)" % (idx, name))
+        data = load_patch(_name, idx)
+        if not data or "state" not in data or not hasattr(_engine, "load_patch_state"):
+            toast(t("load_failed"))
+            return False
+        _engine.load_patch_state(data["state"])
+        _arm_pot_pickup()
+        _user_slot = idx
+        _push_led_levels()
     else:
         set_patch(idx)
-        print("cynthia: loaded default patch %d (%s)" % (idx, name))
+    return True
 
 
 def _draw_patch_list_ui(disp):
-    """Draw patch list view: tabs at top ([Default] / [User]) + 5 rows + scrollbar."""
-    # Compact tab bar at y=0..10 (full-screen view, no double header)
-    for tab_i, (is_u, lbl) in enumerate(((False, t("default")), (True, t("user")))):
-        tx = tab_i * 64
-        active = (_patch_list_user == is_u)
-        txt = disp.fit_text(display.FONT_5X7, lbl.strip("[]"), 60)
-        tw = disp.str_width(display.FONT_5X7, txt)
+    for tab, key in enumerate(("default", "user")):
+        x = tab * 64
+        active = tab == _patch_list_user
         if active:
-            disp.fill_rect(tx, 0, 64, 10, 1)
-            disp.draw_str(display.FONT_5X7, tx + (64 - tw) // 2, 8, txt, 0)
-        else:
-            disp.rect(tx, 0, 64, 10, 1)
-            disp.draw_str(display.FONT_5X7, tx + (64 - tw) // 2, 8, txt, 1)
-
+            disp.fill_rect(x, 0, 64, 10, 1)
+        txt = t(key)
+        tx = x + (64 - disp.str_width(display.FONT_5X7, txt)) // 2
+        disp.draw_str(display.FONT_5X7, tx, 8, txt, 0 if active else 1)
     count = len(_patch_list_items)
-    if count == 0:
-        em = t("empty")
-        ew = disp.str_width(display.FONT_5X7, em)
-        disp.draw_str(display.FONT_5X7, max(0, (128 - ew) // 2), 38, em, 1)
-        return
-
-    visible_lines = 5
-    line_h = 10
-    start_y = 20
-    row_w = 124 if count > visible_lines else 128
-
-    global _patch_list_scroll
-    if _patch_list_cursor < _patch_list_scroll:
-        _patch_list_scroll = _patch_list_cursor
-    elif _patch_list_cursor >= _patch_list_scroll + visible_lines:
-        _patch_list_scroll = _patch_list_cursor - visible_lines + 1
-    if _patch_list_scroll > max(0, count - visible_lines):
-        _patch_list_scroll = max(0, count - visible_lines)
-    scroll_offset = _patch_list_scroll
-    for i in range(visible_lines):
-        item_idx = scroll_offset + i
-        if item_idx >= count:
-            break
-        y_pos = start_y + i * line_h
-        is_cur = (item_idx == _patch_list_cursor)
-
-        idx_val, patch_name = _patch_list_items[item_idx]
-        line_str = "%3d %s" % (idx_val + 1 if not _patch_list_user else idx_val, patch_name)
-        line_str = disp.fit_text(display.FONT_5X7, line_str, row_w - 4)
-
-        if is_cur:
-            disp.fill_rect(0, y_pos - 7, row_w, line_h, 1)
-            disp.draw_str(display.FONT_5X7, 2, y_pos, line_str, 0)
-        else:
-            disp.draw_str(display.FONT_5X7, 2, y_pos, line_str, 1)
-
-    if count > visible_lines:
-        track_y, track_h = 12, 50
-        disp.rect(126, track_y, 2, track_h, 1)
-        bar_h = max(4, (visible_lines * track_h) // count)
-        denom = count - visible_lines
-        bar_y = track_y + (0 if denom <= 0 else (scroll_offset * (track_h - bar_h)) // denom)
-        disp.fill_rect(126, bar_y, 2, bar_h, 1)
+    if not count:
+        txt = t("no_patches" if _patch_list_user else "empty")
+        x = (128 - disp.str_width(display.FONT_5X7, txt)) // 2
+        disp.draw_str(display.FONT_5X7, x, 34, txt, 1)
+    else:
+        top = max(0, min(_patch_list_cursor - 2, count - panels.ROWS))
+        for i in range(top, min(count, top + panels.ROWS)):
+            idx, name = _patch_list_items[i]
+            panels.row(disp, i - top, i == _patch_list_cursor, name, number="%03d" % (idx + 1))
+        panels.scroll(disp, top, count)
+    panels.hint(disp, t("patch_hint"))
 
 
 def mark_dirty():
@@ -3514,43 +3336,55 @@ def _draw_ui(force=False):
 
     # Full-panel screens draw their own inverted title/tab bar at y=0..10 so
     # they never stack a redundant double header above the list.
-    if _pots_debug:
+    if _quick_active:
+        panels.launcher(disp, _name_label or _name or "CYNTHIA", _quick_sel,
+                        _quick_enabled, _stepseq.playing, _looper.playing, _looper.length)
+    elif _menu_active:
+        if _menu_style() == "list":
+            _draw_menu_list(disp)
+        else:
+            pages = _menu_page_count()
+            panels.title(disp, t("instruments"), "%d/%d" % (_menu_page + 1, pages) if pages > 1 else "")
+            disp.draw_instrument_grid(_menu_page_labels(), _menu_row, _menu_col)
+            disp.draw_app_bar(t("settings"), selected=(_menu_row == SETTINGS_ROW))
+    elif _pots_debug:
         _draw_pot_debug(disp)
-        disp.show()
-        return
-    if _seq_active or _looper.active:
+    elif _confirm_clear:
+        question = t("clear_track") % (_looper.track + 1) if _looper.active else t("clear_steps")
+        panels.title(disp, t("looper" if _looper.active else "sequencer"))
+        x = (128 - disp.str_width(display.FONT_5X7, question)) // 2
+        disp.draw_str(display.FONT_5X7, x, 35, question, 1)
+        panels.hint(disp, t("confirm_clear"))
+    elif _seq_active or _looper.active:
         if _looper.active:
             _looper.draw(disp, _menu_knob_last if time.ticks_diff(_menu_knob_until, _last_paint_ms) > 0 else -1)
         else:
             _stepseq.draw_ui(disp)
-        if _toast_active():
-            _draw_toast(disp)
-        disp.show()
-        return
-    if _local_active:
+    elif _local_active:
         _draw_local_ui(disp)
-        disp.show()
-        return
-    if _settings_active:
+    elif _settings_active:
         _draw_settings_ui(disp)
-        disp.show()
-        return
-    if _save_menu_active:
+    elif _save_menu_active:
         _draw_save_menu_ui(disp)
-        disp.show()
-        return
-    if _patch_list_active:
+    elif _patch_list_active:
         _draw_patch_list_ui(disp)
-        disp.show()
-        return
-    if _pots_active:
+    elif _pots_active:
         if _pots_edit:
             _draw_pots_edit(disp)
         else:
             _draw_pots_ui(disp)
-        disp.show()
-        return
-    # Always draw header (C++ _drawHeader before everything).
+    elif _engine is None and _sketch_mod is not None and not _toast_active() and not _gestures.active():
+        # Third-party sketches can own the OLED instead of supplying draw_ui.
+        return False
+    else:
+        _draw_play(disp)
+    if not _confirm_clear and _toast_active():
+        _draw_toast(disp)
+    disp.show()
+    return True
+
+
+def _draw_play(disp):
     # Prefer the instrument's friendly name from meta.json ("Juno-106") over the
     # folder slug ("juno") — the REPL menu already shows the friendly one, so the
     # screen and the console disagreed. Fitted so a long name cannot overrun the
@@ -3642,35 +3476,6 @@ def _draw_ui(force=False):
             disp.line(92, 2, 96, 6, 1)
             disp.line(96, 6, 94, 8, 1)
 
-    if _toast_active() and not (_menu_active or _settings_active
-                                or _save_menu_active or _patch_list_active):
-        _draw_toast(disp)
-        disp.show()
-        return
-
-    if _menu_active:
-        if _menu_style() == "list":
-            disp.fill(0)
-            _draw_menu_list(disp)
-            disp.show()
-            return
-        # Clean inverted title bar for browser grid too (replaces OCT/NAME/BATT)
-        disp.fill(0)
-        disp.fill_rect(0, 0, 128, 10, 1)
-        m_title = t("instruments")
-        if _menu_page_count() > 1:
-            m_title = "%s %d/%d" % (m_title, _menu_page + 1, _menu_page_count())
-        m_title = disp.fit_text(display.FONT_5X7, m_title, 122)
-        mw = disp.str_width(display.FONT_5X7, m_title)
-        disp.draw_str(display.FONT_5X7, max(2, (128 - mw) // 2), 8, m_title, 0)
-        labels = _menu_page_labels()
-        if _menu_row < SETTINGS_ROW:
-            disp.draw_instrument_grid(labels, _menu_row, _menu_col)
-        else:
-            disp.draw_instrument_grid(labels, -1, -1)
-        disp.draw_app_bar(t("settings"), selected=(_menu_row == SETTINGS_ROW))
-        disp.show()
-        return
     _g = _gestures.active()
     if _g is not None:
         _label = _g.label() if callable(_g.label) else (_g.label or _g.name)
@@ -3681,9 +3486,9 @@ def _draw_ui(force=False):
         w = int(96 * _g.progress())
         if w > 0:
             disp.fill_rect(16, 36, w, 6, 1)
-        disp.show()
         return
     if _engine is None or not hasattr(_engine, "draw_ui"):
+        panels.hint(disp, t("open_hint"))
         return
 
     # Engine UI below the header (y_offset=10 matches the C++ drawUI(10))
@@ -3691,7 +3496,6 @@ def _draw_ui(force=False):
         _engine.draw_ui(disp, 10)
     except Exception as e:
         print("cynthia: draw_ui failed:", e)
-    disp.show()
 
 # --- Joystick calibration with display UI ---
 
@@ -3859,15 +3663,11 @@ def calibrate_ui():
         _draw_ui(force=True)
 
 
-# --- Per-instrument (local) settings ---------------------------------------
-# Reached by holding the stick down (~1.2s), or by long-pressing the joystick
-# button while the stick is down. This is the instrument's own panel: its
-# patches, its knob assignments, and a door to the global settings. Future
-# instrument-scoped features (sequencer) belong here rather than in the global
-# settings app.
+# --- Per-instrument editor -------------------------------------------------
 _local_active = False
 _local_row = 0
-_local_scroll = 0
+_local_count = 0
+_operator_row = -1
 
 # Physical pot -> engine parameter channel. Identity by default; persisted per
 # instrument in state.json so an assignment survives a reboot and does not
@@ -3875,37 +3675,15 @@ _local_scroll = 0
 _knob_map = list(range(16))
 
 
-def _local_rows():
-    """Rows for the per-instrument settings panel.
-
-    Sequencer and Looper first, then instrument-specific parameters exposed by
-    `engine.local_settings_rows()` (e.g. DX7 full 6-operator editor, Juno
-    chorus/noise/VCF/VCA, Sampler rec/loop), followed by standard rows.
-    Row tuple: (key, kind, label_or_key, value_str_or_None).
-    """
-    rows = [("seq", "action", "sequencer", None),
-            ("looper", "action", "looper", None)]
-    if _engine is not None and hasattr(_engine, "local_settings_rows"):
-        try:
-            for item in _engine.local_settings_rows():
-                k, lbl, val = item[0], item[1], item[2]
-                rows.append((k, "eng", lbl, val))
-        except Exception:
-            pass
-    rows.append(("patch", "patch", "patch", None))
-    rows.append(("knobs", "action", "knob_map", None))
-    if _engine is not None and hasattr(_engine, "save_patch_state"):
-        rows.append(("save", "action", "save_patch", None))
-    rows.append(("global", "action", "settings", None))
-    rows.append(("back", "action", "back", None))
-    return rows
 def _inst_state_path():
     return "/user/instruments/%s/state.json" % _name if _name else None
 
 
 def _load_knob_map():
-    """Load this instrument's pot routing, defaulting to identity."""
-    global _knob_map
+    """Reset instrument-scoped cursors and restore the physical knob routing."""
+    global _knob_map, _local_row, _user_slot, _pots_sel
+    _local_row = _pots_sel = 0
+    _user_slot = None
     _knob_map = list(range(16))
     path = _inst_state_path()
     if not path:
@@ -3951,10 +3729,19 @@ def _save_knob_map():
 
 
 def open_local_settings():
-    global _local_active, _local_row, _local_scroll
+    global _local_active, _local_count, _local_row, _operator_row
+    rows = _engine.local_settings_rows() if hasattr(_engine, "local_settings_rows") else ()
+    if not rows:
+        _open_quick()
+        return
+    _local_count = len(rows)
+    _local_row = min(_local_row, _local_count - 1)
+    _operator_row = -1
+    for i, row in enumerate(rows):
+        if row[0] == "dx_op_sel":
+            _operator_row = i
+            break
     _local_active = True
-    _local_row = 0
-    _local_scroll = 0
     _joy_reset()
     _draw_ui(force=True)
 
@@ -3971,166 +3758,30 @@ def is_local_settings_active():
 
 
 def _draw_local_ui(disp):
-    """Full-screen per-instrument settings with inverted title bar + 5 rows."""
-    title = (_name_label or _name or "CYNTHIA").upper()
-    title = disp.fit_text(display.FONT_5X7, title, 122)
-    disp.fill_rect(0, 0, 128, 10, 1)
-    tw = disp.str_width(display.FONT_5X7, title)
-    disp.draw_str(display.FONT_5X7, max(2, (128 - tw) // 2), 8, title, 0)
+    rows = _engine.local_settings_rows()
+    top = _page_top(_local_row)
+    name = _name_label or _name or "CYNTHIA"
+    if _operator_row >= 0:
+        name = "K15: " + rows[_operator_row][2]
+    panels.page(disp, name, top, len(rows))
+    for ri in range(top, min(len(rows), top + panels.ROWS)):
+        key, label, value = rows[ri]
+        panels.row(disp, ri - top, ri == _local_row, label,
+                   str(value) if value is not None else "", str(ri - top + 1))
 
-    rows = _local_rows()
-    total = len(rows)
-    line_h = 10
-    visible = 5
-    start_y = 20
-    global _local_row, _local_scroll
-    if _local_row >= total:
-        _local_row = max(0, total - 1)
-    if _local_row < _local_scroll:
-        _local_scroll = _local_row
-    elif _local_row >= _local_scroll + visible:
-        _local_scroll = _local_row - visible + 1
-
-    row_w = 124 if total > visible else 128
-    for i in range(visible):
-        ri = _local_scroll + i
-        if ri >= total:
-            break
-        key, kind, label_or_key, eng_val = rows[ri]
-        y = start_y + i * line_h
-        sel = (ri == _local_row)
-        if kind == "eng":
-            raw_lbl = "%d:%s" % (i + 1, str(label_or_key))
-            raw_val = str(eng_val) if eng_val is not None else ""
-            val = disp.fit_text(display.FONT_5X7, raw_val, 50) if raw_val else ""
-            if sel and val:
-                cand = "<" + val + ">"
-                if disp.str_width(display.FONT_5X7, cand) <= 56:
-                    val = cand
-            vw = disp.str_width(display.FONT_5X7, val) if val else 0
-            label = disp.fit_text(display.FONT_5X7, raw_lbl, max(46, row_w - vw - 8))
-        else:
-            raw_lbl = t(label_or_key)
-            if key == "seq":
-                val = (">%d" % _stepseq.bpm) if _stepseq.playing else ">"
-                vw = disp.str_width(display.FONT_5X7, val)
-                label = disp.fit_text(display.FONT_5X7, raw_lbl, max(48, row_w - vw - 8))
-            elif key == "patch":
-                raw_lbl = "%d:%s" % (i + 1, raw_lbl)
-                val = disp.fit_text(display.FONT_5X7, str(current_patch_name() or "---"), 54)
-                vw = disp.str_width(display.FONT_5X7, val)
-                label = disp.fit_text(display.FONT_5X7, raw_lbl, max(42, row_w - vw - 8))
-            elif key in ("looper", "knobs", "save", "global"):
-                val = ">"
-                label = disp.fit_text(display.FONT_5X7, raw_lbl, row_w - 14)
-            else:
-                val = ""
-                label = disp.fit_text(display.FONT_5X7, raw_lbl, row_w - 6)
-        if sel:
-            disp.fill_rect(0, y - 7, row_w, line_h, 1)
-            disp.draw_str(display.FONT_5X7, 2, y, label, 0)
-            if val:
-                vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val)
-                disp.draw_str(display.FONT_5X7, max(52, vx), y, val, 0)
-        else:
-            disp.draw_str(display.FONT_5X7, 2, y, label, 1)
-            if val:
-                vx = (row_w - 2) - disp.str_width(display.FONT_5X7, val)
-                disp.draw_str(display.FONT_5X7, max(52, vx), y, val, 1)
-    if total > visible:
-        track_y, track_h = 12, 50
-        disp.rect(126, track_y, 2, track_h, 1)
-        thumb_h = max(4, (visible * track_h) // total)
-        denom = total - visible
-        off = 0 if denom <= 0 else (_local_scroll * (track_h - thumb_h)) // denom
-        disp.fill_rect(126, track_y + off, 2, thumb_h, 1)
 
 def _local_step_row(row_idx, delta):
-    """Step local-settings row `row_idx` by `delta` (-1/+1)."""
-    rows = _local_rows()
-    if not (0 <= row_idx < len(rows)):
-        return False
-    key, kind = rows[row_idx][0], rows[row_idx][1]
-    if kind == "eng" and _engine is not None and hasattr(_engine, "local_settings_step"):
-        if _engine.local_settings_step(key, delta):
-            if _rel_pots:
-                _seed_pot_positions()
-            _push_led_levels()
-            mark_dirty()
-            return True
-    elif key == "patch":
-        if delta > 0:
-            next_patch()
-        else:
-            prev_patch()
-        mark_dirty()
-        return True
-    return False
-
-
-def _local_step_current(delta):
-    """Step the currently selected local-settings row by `delta` (-1/+1)."""
-    return _local_step_row(_local_row, delta)
-
-
-def _local_activate():
-    """Enter/execute the selected local-settings row."""
-    rows = _local_rows()
-    if not (0 <= _local_row < len(rows)):
-        return
-    key, kind = rows[_local_row][0], rows[_local_row][1]
-    if kind == "eng":
-        _local_step_current(1)
-    elif key == "seq":
-        open_sequencer()
-    elif key == "looper":
-        open_looper()
-    elif key == "patch":
-        close_local_settings()
-        _toggle_patch_list()
-    elif key == "back":
-        close_local_settings()
-    elif key == "knobs":
-        close_local_settings()
-        open_pots(edit=True)
-    elif key == "save":
-        if _engine is not None and hasattr(_engine, "save_patch_state"):
-            close_local_settings()
-            _open_save_menu()
-        else:
-            toast(t("cannot_save"), 1200)
-    elif key == "global":
-        close_local_settings()
-        open_settings()
-
-def _handle_joystick_local(jx, jy):
-    global _local_row
-    now = time.ticks_ms()
-    rows = _local_rows()
-    changed = False
-
-    ax = abs(jx - 0.5)
-    ay = abs(jy - 0.5)
-    dy_raw = _joy_axis(1, jy, now)
-    dx_raw = _joy_axis(0, jx, now)
-    dy = dy_raw if (ay >= ax * 0.6 or _joy_dir[1] != 0) else 0
-    if dy:
-        new_row = _local_row - dy
-        if new_row < 0:
-            new_row = 0
-        elif new_row > len(rows) - 1:
-            new_row = len(rows) - 1
-        if new_row != _local_row:
-            _local_row = new_row
-            changed = True
-
-    dx = dx_raw if (ax > ay and _joy_dir[1] == 0) else 0
-    if dx and 0 <= _local_row < len(rows):
-        if _local_step_current(dx):
+    rows = _engine.local_settings_rows()
+    key = rows[row_idx][0]
+    step = 1 if delta > 0 else -1
+    for _ in range(min(abs(delta), 8)):
+        if not _engine.local_settings_step(key, step):
             return
+    if _rel_pots:
+        _seed_pot_positions()
+    _push_led_levels()
+    mark_dirty()
 
-    if changed:
-        mark_dirty()
 
 # --- MIDI looper ------------------------------------------------------------
 def open_looper():
@@ -4157,11 +3808,7 @@ def _handle_loop_button(idx, kind):
         if message:
             toast(message)
     elif idx == BTN_PATCH_NEXT:
-        if short:
-            _looper.command("finish" if _looper.armed >= 0 else "stop" if _looper.playing else "play")
-        else:
-            _looper.command("clear")
-            toast(t("seq_cleared"), 600)
+        _looper.command("finish" if _looper.armed >= 0 else "stop" if _looper.playing else "play")
     elif idx == BTN_PATCH_PREV:
         toast(t("loop_undo") if _looper.undo() else t("loop_no_undo"), 700)
     elif idx in (BTN_OCTAVE_DOWN, BTN_OCTAVE_UP) and not _gesture_active("calibrate"):
@@ -4202,8 +3849,7 @@ def sequencer():
 
 def _handle_joystick_seq(jx, jy):
     now = time.ticks_ms()
-    dx = _joy_axis(0, jx, now)
-    dy = _joy_axis(1, jy, now)
+    dx, dy = _nav_steps(jx, jy, now)
     if _stepseq.move_joy(dx, dy):
         _push_led_levels()
         mark_dirty()
@@ -4213,7 +3859,7 @@ def _handle_joystick_seq(jx, jy):
 # and handled in _handle_event; these cover what an event cannot express.
 
 def _ui_free():
-    return not (_menu_active or _settings_active or _save_menu_active
+    return not (_quick_active or _menu_active or _settings_active or _save_menu_active
                 or _patch_list_active or _pots_active or _local_active
                 or _pots_debug or _seq_active or _looper.active or _STOP_POLL or not _running)
 

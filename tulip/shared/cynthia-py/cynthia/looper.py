@@ -135,7 +135,9 @@ class Looper:
             return '%s: %s' % (t('loop_patch'), self.live)
         if self.counts[self.track]:
             return t('loop_dub')
-        return t('loop_play_hint' if self.playing else 'loop_hint')
+        if self.playing:
+            return t('loop_play_hint')
+        return t('loop_resume' if self.length else 'loop_hint')
 
     def draw(self, disp, knob=-1):
         font, small = display.FONT_5X7, display.FONT_4X6
@@ -162,6 +164,8 @@ class Looper:
                 disp.hline(93, y - 2, 16, ink)
                 disp.fill_rect(93 + self.level[i] * 13 // 100, y - 5, 3, 6, ink)
                 disp.draw_str(font, 111, y, '%3d' % self.level[i], ink)
+            elif not ink and self.armed < 0:
+                disp.draw_str(small, 82, y, 'K7 ' + t('patch'), ink)
         if self.length:
             disp.hline(1, 53, 126, 1)
             for x in (1, 32, 63, 94, 126):

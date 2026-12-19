@@ -26,6 +26,7 @@ import time
 
 import amy
 import tulip
+from ..i18n import t
 
 SYNTH = 1              # MIDI ch 1 so the 28-key keyboard plays the sample
 PRESET = 1024          # first user memory-PCM preset
@@ -224,7 +225,7 @@ class SamplerInstrument:
         if self._recording:
             return True
         if not hasattr(tulip, "cynthia_mic_start"):
-            self._status = "No mic in build"
+            self._status = t("sm_no_mic")
             return False
         # Silence synth while recording
         try:
@@ -236,7 +237,7 @@ class SamplerInstrument:
         self._filled_cols = 0
         self._trim_pending = False
         if not tulip.cynthia_mic_start(int(self._rec_sec)):
-            self._status = "Mic init failed"
+            self._status = t("sm_init")
             return False
         self._recording = True
         self._last_live_ms = 0
@@ -255,7 +256,7 @@ class SamplerInstrument:
                 n = 0
         self._recording = False
         if not n or n < 256:
-            self._status = "Too short"
+            self._status = t("sm_short")
             return 0
         info = None
         if hasattr(tulip, "cynthia_mic_info"):
@@ -318,7 +319,7 @@ class SamplerInstrument:
                 print("sampler: cynthia_mic_load_amy failed:", e)
                 loaded = 0
         if loaded <= 0:
-            self._status = "Load failed"
+            self._status = t("load_failed")
             return
         self._preset = preset
         self._trim_len = loaded
@@ -511,9 +512,9 @@ class SamplerInstrument:
 
     def local_settings_rows(self):
         return [
-            ("sm_loop", "Loop",     "On" if self._loop else "Off"),
-            ("sm_len",  "Max Rec",  "%ds" % self._rec_sec),
-            ("sm_root", "Root",     "MIDI %d" % self._root),
+            ("sm_loop", t("sm_loop"), t("ble_on" if self._loop else "ble_off")),
+            ("sm_len", t("sm_length"), "%ds" % self._rec_sec),
+            ("sm_root", t("sm_root"), "MIDI %d" % self._root),
         ]
 
     def local_settings_step(self, key, delta):
@@ -559,14 +560,14 @@ class SamplerInstrument:
         """Live recording waveform, trimmed sample waveform, or idle prompt."""
         from ..display import FONT_5X7, FONT_4X6
 
-        bx, by, bw, bh = 0, y_offset + 12, 128, 34
+        bx, by, bw, bh = 0, y_offset + 12, 128, 32
 
         if self._recording:
             cur_n = tulip.cynthia_mic_len() if hasattr(tulip, "cynthia_mic_len") else 0
             cur_s = cur_n / float(self._rate)
             # Inverted REC strip
             disp.fill_rect(0, y_offset + 1, 128, 9, 1)
-            disp.draw_str(FONT_5X7, 3, y_offset + 8, "REC", 0)
+            disp.draw_str(FONT_5X7, 3, y_offset + 8, t("loop_rec"), 0)
             t_txt = "%.1f / %ds" % (cur_s, self._rec_sec)
             tw = disp.str_width(FONT_5X7, t_txt)
             disp.draw_str(FONT_5X7, 125 - tw, y_offset + 8, t_txt, 0)
@@ -587,7 +588,7 @@ class SamplerInstrument:
 
         if not self._length:
             # Clean idle prompt showing 4 control buttons with BTN3 highlighted
-            msg = self._status if self._status else "HOLD [NEXT] TO REC"
+            msg = self._status or t("sm_record")
             mw = disp.str_width(FONT_5X7, msg)
             disp.draw_str(FONT_5X7, max(0, (128 - mw) // 2), y_offset + 14, msg, 1)
 
@@ -600,7 +601,7 @@ class SamplerInstrument:
                     disp.fill_rect(cx - 2, cy - 2, 5, 5, 0)
                 else:
                     disp.rect(cx - 4, cy - 4, 9, 9, 1)
-            hint = "Release to play"
+            hint = t("sm_release")
             hw = disp.str_width(FONT_4X6, hint)
             disp.draw_str(FONT_4X6, (128 - hw) // 2, 61, hint, 1)
             return
@@ -612,9 +613,12 @@ class SamplerInstrument:
         left_s = "%.2fs" % dur
         disp.draw_str(FONT_5X7, 2, y_offset + 8, left_s, 1)
         if self._status:
-            st = disp.fit_text(FONT_4X6, self._status, 62)
+            st = disp.fit_text(FONT_4X6, self._status, 56)
             sw = disp.str_width(FONT_4X6, st)
             disp.draw_str(FONT_4X6, (128 - sw) // 2, y_offset + 8, st, 1)
+        else:
+            root = "MIDI %d" % self._root
+            disp.draw_str(FONT_4X6, (128 - disp.str_width(FONT_4X6, root)) // 2, y_offset + 8, root, 1)
         badge = "LOOP" if self._loop else "1-SH"
         bw_t = disp.str_width(FONT_4X6, badge)
         if self._loop:
@@ -628,7 +632,7 @@ class SamplerInstrument:
 
         # Footer: trim range + gain
         fy = 62
-        disp.draw_str(FONT_4X6, 2, fy, "%.2f-%.2fs" % (t0, t1), 1)
+        disp.draw_str(FONT_4X6, 2, fy, "%s %.2f-%.2fs" % (t("sm_trim"), t0, t1), 1)
         g_txt = "x%.1f" % self._gain
         gw = disp.str_width(FONT_4X6, g_txt)
         disp.draw_str(FONT_4X6, 126 - gw, fy, g_txt, 1)

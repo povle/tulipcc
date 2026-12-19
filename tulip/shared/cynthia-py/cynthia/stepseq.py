@@ -14,7 +14,7 @@
 #       other 15 LEDs continue showing live synth knob parameter levels!
 #
 # Direct access from PLAY: push joystick UP and hold its click for 800 ms.
-# A normal short click still opens local settings (Sequencer is its first row).
+# Short click opens the tool menu; Next on Steps toggles background playback.
 # Controls inside the Sequencer screen:
 #   - 28-key keyboard      : press a key (or chord!) to record it onto the
 #                            selected step and auto-advance to the next step.
@@ -24,7 +24,7 @@
 #   - Joystick Up/Down     : switch between 16-step grid rows & transport bar.
 #   - Joystick Click (B4)  : Play / Stop transport.
 #   - BTN3 (Next)          : Clear current step (rest) and advance cursor;
-#                            Long-press BTN3 = clear entire pattern.
+#                            Long-press BTN3 then click = clear entire pattern.
 #   - BTN2 (Prev), or long joystick click: return to instrument; playback stays on.
 #   - Oct- / Oct+          : adjust the focused transport parameter, or change
 #                            keyboard octave while the step grid is focused.
@@ -580,9 +580,9 @@ class StepSequencer:
         disp.fill_rect(0, 0, 128, 10, 1)
         status = ">" if self.playing else "[]"
         hdr_l = "%s %s" % (status, t("sequencer"))
-        disp.draw_str(display.FONT_5X7, 2, 8, disp.fit_text(display.FONT_5X7, hdr_l, 78), 0)
-        hdr_r = "%d" % self.bpm
+        hdr_r = t("seq_stop" if self.playing else "seq_start")
         rw = disp.str_width(display.FONT_5X7, hdr_r)
+        disp.draw_str(display.FONT_5X7, 2, 8, disp.fit_text(display.FONT_5X7, hdr_l, 120 - rw), 0)
         disp.draw_str(display.FONT_5X7, 126 - rw, 8, hdr_r, 0)
 
         # 2. Transport parameter strip mapped 1:1 to Custom knobs K1..K4
@@ -657,19 +657,19 @@ class StepSequencer:
 
         # 4. Footer: selected step summary or contextual hint
         disp.hline(0, 54, 128, 1)
-        if active_k == 5:
-            prefix = "6:%s %d" % (t("velocity"), self.velocity)
+        if self.focus_row == 0 and active_k != 5:
+            prefix = ("BPM", "LEN", "DIV", "GATE")[self.bar_col]
+            hint = t("seq_edit")
         else:
-            notes = self.steps[self.cursor]
-            if notes:
-                n_str = " ".join(note_name(n) for n in notes[:4])
-                if len(notes) > 4:
-                    n_str += "+"
+            hint = t("seq_clear_hint")
+            if active_k == 5:
+                prefix = "VEL %d" % self.velocity
+            elif self.steps[self.cursor]:
+                names = " ".join(note_name(n) for n in self.steps[self.cursor])
+                prefix = "%02d:%s" % (self.cursor + 1, names)
             else:
-                n_str = t("seq_rest")
-            prefix = "%02d:%s" % (self.cursor + 1, n_str)
-        disp.draw_str(display.FONT_4X6, 2, 62,
-                      disp.fit_text(display.FONT_4X6, prefix, 92), 1)
-        hint = t("seq_clear_hint") if self.focus_row in (1, 2) else "V%d" % self.velocity
+                prefix = "%02d %s" % (self.cursor + 1, t("seq_keys"))
         hw = disp.str_width(display.FONT_4X6, hint)
+        disp.draw_str(display.FONT_4X6, 2, 62,
+                      disp.fit_text(display.FONT_4X6, prefix, 120 - hw), 1)
         disp.draw_str(display.FONT_4X6, 126 - hw, 62, hint, 1)
