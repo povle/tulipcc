@@ -108,8 +108,8 @@ const uint8_t mp_usbd_builtin_desc_cfg[CONFIG_TOTAL_LEN_MIDI] = {
     TUD_MIDI_DESCRIPTOR(ITF_NUM_MIDI, 0, EPNUM_MIDI, 0x80 | EPNUM_MIDI, 64),
 
 #ifdef CYNTHIA
-    // Fixed-clock UAC2, stereo synthesizer (USB terminal type 0x0713),
-    // no host volume unit. Alt 0 reserves no bandwidth; alt 1 captures the mix.
+    // Expose the stereo mix as Line In: Windows hides synthesizer terminals
+    // (0x0713) by default. Alt 0 reserves no bandwidth; alt 1 captures the mix.
     TUD_AUDIO_DESC_IAD(ITF_NUM_AUDIO, 2, 0),
     TUD_AUDIO_DESC_STD_AC(ITF_NUM_AUDIO, 0, 0),
     TUD_AUDIO_DESC_CS_AC(0x0200, AUDIO_FUNC_MUSICAL_INSTRUMENT,
@@ -117,7 +117,7 @@ const uint8_t mp_usbd_builtin_desc_cfg[CONFIG_TOTAL_LEN_MIDI] = {
     TUD_AUDIO_DESC_CLK_SRC(4, AUDIO_CLOCK_SOURCE_ATT_INT_FIX_CLK,
         (AUDIO_CTRL_R << AUDIO_CLOCK_SOURCE_CTRL_CLK_FRQ_POS) |
         (AUDIO_CTRL_R << AUDIO_CLOCK_SOURCE_CTRL_CLK_VAL_POS), 0, 0),
-    TUD_AUDIO_DESC_INPUT_TERM(1, 0x0713, 0, 4, 2, 3, 0, 0, 0),
+    TUD_AUDIO_DESC_INPUT_TERM(1, 0x0603, 0, 4, 2, 3, 0, 0, 0),
     TUD_AUDIO_DESC_OUTPUT_TERM(3, AUDIO_TERM_TYPE_USB_STREAMING, 0, 1, 4, 0, 0),
     TUD_AUDIO_DESC_STD_AS_INT(ITF_NUM_STREAM, 0, 0, 0),
     TUD_AUDIO_DESC_STD_AS_INT(ITF_NUM_STREAM, 1, 1, 0),
