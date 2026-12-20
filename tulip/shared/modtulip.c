@@ -952,6 +952,24 @@ STATIC mp_obj_t tulip_cynthia_buttons(void) {
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(tulip_cynthia_buttons_obj, tulip_cynthia_buttons);
 
+#ifdef CYNTHIA
+extern void cynthia_keyboard_config(uint8_t channel, uint8_t velocity, bool local);
+extern void cynthia_usb_midi(uint8_t status, uint8_t data1, uint8_t data2);
+STATIC mp_obj_t tulip_cynthia_keyboard(mp_obj_t ch, mp_obj_t vel, mp_obj_t local) {
+    cynthia_keyboard_config(mp_obj_get_int(ch), mp_obj_get_int(vel), mp_obj_is_true(local));
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_3(tulip_cynthia_keyboard_obj, tulip_cynthia_keyboard);
+
+STATIC mp_obj_t tulip_cynthia_usb_midi(mp_obj_t status, mp_obj_t a, mp_obj_t b) {
+    int st = mp_obj_get_int(status);
+    if ((st & ~15) != 0xb0 && (st & ~15) != 0xe0) mp_raise_ValueError(MP_ERROR_TEXT("expected CC or pitch bend"));
+    cynthia_usb_midi(st, mp_obj_get_int(a) & 127, mp_obj_get_int(b) & 127);
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_3(tulip_cynthia_usb_midi_obj, tulip_cynthia_usb_midi);
+#endif
+
 STATIC mp_obj_t tulip_cynthia_midi_tap(void) {
     // Drain the C input task's MIDI tap. Returns one message as bytes, or
     // None when empty, so the Python poll can forward it to BLE-MIDI with no
@@ -2638,6 +2656,10 @@ STATIC const mp_rom_map_elem_t tulip_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cynthia_joystick), MP_ROM_PTR(&tulip_cynthia_joystick_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_buttons), MP_ROM_PTR(&tulip_cynthia_buttons_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_button_event), MP_ROM_PTR(&tulip_cynthia_button_event_obj) },
+#ifdef CYNTHIA
+    { MP_ROM_QSTR(MP_QSTR_cynthia_keyboard), MP_ROM_PTR(&tulip_cynthia_keyboard_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cynthia_usb_midi), MP_ROM_PTR(&tulip_cynthia_usb_midi_obj) },
+#endif
     { MP_ROM_QSTR(MP_QSTR_cynthia_midi_tap), MP_ROM_PTR(&tulip_cynthia_midi_tap_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_midi_tap_dropped), MP_ROM_PTR(&tulip_cynthia_midi_tap_dropped_obj) },
     { MP_ROM_QSTR(MP_QSTR_cynthia_octave_shift), MP_ROM_PTR(&tulip_cynthia_octave_shift_obj) },

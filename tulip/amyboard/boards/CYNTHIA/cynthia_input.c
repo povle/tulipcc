@@ -129,6 +129,10 @@ static bool s_key_state[CYNTHIA_NUM_KEYS] = {false};
 // Used on Note-Off so octave shifts while a key is held still release the
 // exact note that was triggered instead of stranding it.
 static uint8_t s_key_active_note[CYNTHIA_NUM_KEYS];
+// Latch destinations too: changing Local or channel must not strand held keys.
+static uint8_t s_key_route[CYNTHIA_NUM_KEYS];
+#define LOCAL_ROUTE 0x10
+static volatile uint32_t s_keyboard = (100u << 8) | LOCAL_ROUTE;
 static uint32_t s_key_last_change[CYNTHIA_NUM_KEYS] = {0};
 static bool s_mcp_btn_state[4] = {false};
 static uint32_t s_mcp_btn_debounce[4] = {0};
@@ -173,8 +177,8 @@ static volatile uint32_t s_midi_tap_dropped = 0;
 static void midi_tap_push(const uint8_t *msg, uint8_t len) {
     if (len == 0 || len > 3) return;
     // Time-stamp directly against the audio clock, before the lossy UI ring.
-    if (len == 3 && (msg[0] == 0x90 || msg[0] == 0x80))
-        cynthia_loop_key(msg[1], msg[0] == 0x90 ? msg[2] : 0);
+    cynthia_loop_key(msg[1], (msg[0] & 0xf0) == 0x90 ? msg[2] : 0);
+    cynthia_usb_midi(msg[0], msg[1], msg[2]);
     uint8_t head = s_midi_tap_head;
     uint8_t next = (uint8_t)((head + 1) % MIDI_TAP_SIZE);
     if (next == s_midi_tap_tail) {
@@ -187,6 +191,40 @@ static void midi_tap_push(const uint8_t *msg, uint8_t len) {
     s_midi_tap_len[head] = len;
     __sync_synchronize();
     s_midi_tap_head = next;
+}
+
+void cynthia_keyboard_config(uint8_t channel, uint8_t velocity, bool local) {
+    s_keyboard = ((uint32_t)(velocity & 127) << 8) | (channel & 15) | (local ? LOCAL_ROUTE : 0);
+}
+
+static void keyboard_edge(uint8_t i, bool pressed) {
+    uint32_t config = s_keyboard;
+    int note = s_key_active_note[i];
+    if (pressed) {
+        note = BASE_NOTE + i + s_octave_shift * 12;
+        if (note < 0) note = 0;
+        if (note > 127) note = 127;
+        s_key_route[i] = (uint8_t)config;
+    } else if (note > 127) {
+        return;
+    }
+    uint8_t route = s_key_route[i];
+    bool local = route & LOCAL_ROUTE;
+    bool external = true;
+    // Two physical keys may share a pitch after octave changes. Coalesce
+    // them independently for the fixed local synth and each external channel.
+    for (unsigned k = 0; k < CYNTHIA_NUM_KEYS; ++k) {
+        if (k == i || s_key_active_note[k] != note) continue;
+        if (s_key_route[k] & LOCAL_ROUTE) local = false;
+        if ((s_key_route[k] & 15) == (route & 15)) external = false;
+    }
+    s_key_active_note[i] = pressed ? note : 0xff;
+    uint8_t msg[3] = {pressed ? 0x90 : 0x80, note, pressed ? config >> 8 : 0};
+    if (local) midi_local(msg, 3);
+    if (external) {
+        msg[0] |= route & 15;
+        midi_tap_push(msg, 3);
+    }
 }
 
 // Pop one tap event into `out`; returns its length or 0 when empty.
@@ -444,38 +482,7 @@ static void scan_keys_and_buttons(uint32_t now_ms) {
                 s_key_last_change[i] = now_ms;
                 s_key_state[i] = pressed;
 
-                uint8_t midi_msg[3];
-                if (pressed) {
-                    int note = BASE_NOTE + i + (s_octave_shift * 12);
-                    if (note < 0) note = 0;
-                    if (note > 127) note = 127;
-                    s_key_active_note[i] = (uint8_t)note;
-                    midi_msg[0] = 0x90; // Note On ch 0
-                    midi_msg[1] = (uint8_t)note;
-                    midi_msg[2] = 100;  // Fixed velocity
-                    midi_local(midi_msg, 3);
-                    midi_tap_push(midi_msg, 3);
-                } else if (s_key_active_note[i] <= 127) {
-                    uint8_t note = s_key_active_note[i];
-                    s_key_active_note[i] = 0xFF;
-                    // If another physical key is currently holding the exact same
-                    // MIDI note (possible after an octave switch), defer Note-Off
-                    // until the last key holding that pitch releases.
-                    bool still_held = false;
-                    for (uint8_t k = 0; k < CYNTHIA_NUM_KEYS; k++) {
-                        if (s_key_active_note[k] == note) {
-                            still_held = true;
-                            break;
-                        }
-                    }
-                    if (!still_held) {
-                        midi_msg[0] = 0x80; // Note Off ch 0
-                        midi_msg[1] = note;
-                        midi_msg[2] = 0;
-                        midi_local(midi_msg, 3);
-                        midi_tap_push(midi_msg, 3);
-                    }
-                }
+                keyboard_edge(i, pressed);
             }
         }
     }

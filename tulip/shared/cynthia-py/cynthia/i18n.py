@@ -29,6 +29,8 @@ DEFAULT_LOCALE = "en"
 # a missing translation is a visible fallback (the English text) rather than a
 # KeyError or an empty label.
 _EN = {
+    "local_control": "Local Control",
+    "knob_cc": "Knob CC 16-31",
     "quick": "MENU",
     "open_hint": "Click stick for menu",
     "save_hint": "Click:Confirm  Prev:Cancel",
@@ -162,6 +164,8 @@ _EN = {
 }
 
 _RU = {
+    "local_control": "Локал. игра",
+    "knob_cc": "Ручки CC 16-31",
     "quick": "МЕНЮ",
     "open_hint": "Нажмите стик для входа в меню",
     "save_hint": "Клик:Записать  Наз:Отмена",

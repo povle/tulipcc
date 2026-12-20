@@ -24,6 +24,8 @@ bool cynthia_get_button_event(uint8_t *btn_idx, uint8_t *kind);
 // Pops one event into out[0..2] and returns its length, or 0 when empty.
 uint8_t cynthia_midi_tap_pop(uint8_t *out);
 uint32_t cynthia_midi_tap_dropped(void);
+void cynthia_keyboard_config(uint8_t channel, uint8_t velocity, bool local);
+void cynthia_usb_midi(uint8_t status, uint8_t data1, uint8_t data2);
 int8_t cynthia_get_octave_shift(void);
 void cynthia_set_octave_shift(int8_t shift);
 void cynthia_get_debug_status(uint32_t *out_loops, uint32_t *out_ads_reads, uint8_t *out_ads_present, uint8_t *out_ads_port);

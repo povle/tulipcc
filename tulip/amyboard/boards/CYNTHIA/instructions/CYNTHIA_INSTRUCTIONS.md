@@ -684,8 +684,17 @@ Click → **Settings**. The instrument browser also has a Settings entry, below
 the 2×3 grid or at the end of the list.
 
 - Page 1: language, browser layout, MIDI channel (1–16), velocity and octave.
-- Page 2: BLE MIDI, name, status, pot display and pot diagnostics.
-- Page 3: joystick calibration and Back. Click to run an action.
+- Page 2: BLE MIDI, name, status, Local Control and Knob CC 16–31.
+- Page 3: pot display, pot diagnostics, joystick calibration and Back. Click to run an action.
+
+USB carries stereo synth audio and MIDI simultaneously. Keys, pitch bend and
+modulation (CC1) transmit on the selected MIDI channel over USB and connected
+BLE MIDI. Local Control defaults to On. Turn it off when monitoring through a
+DAW that echoes MIDI back: keys and joystick still transmit, but no longer
+play the synth directly. Route the DAW return to channel 1 for the built-in
+lead synth. Looper and step entry still work. Knobs still edit the sound;
+enable Knob CC to also send K1–K16 as CC16–31 (physical order, 0–127).
+Menu-owned knobs don't send CC. Close Settings to save.
 
 **Pots / per-instrument panel.** `pots` in Settings, or **long-press the joystick
 button while the stick is pushed down**, opens a full-panel view of all 16 pots

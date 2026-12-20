@@ -634,9 +634,9 @@ def _apply_knob_deltas(now):
             continue
         if _handle_menu_knob(ch, d, now):
             continue
-        if _engine is None or not hasattr(_engine, "update_pot"):
-            continue
-        if _active_pots is not None and ch not in _active_pots:
+        live = (_engine is not None and hasattr(_engine, "update_pot")
+                and (_active_pots is None or ch in _active_pots))
+        if not live and not midi.knob_cc:
             continue
         target = _knob_map[ch] if ch < len(_knob_map) else ch
         raw_p = _pot_pos[ch] + d
@@ -659,6 +659,10 @@ def _apply_knob_deltas(now):
             mark_dirty()
             continue
         _pot_pos[ch] = p
+        if midi.knob_cc:
+            midi.knob(ch, p)
+        if not live:
+            continue
         if (_c_bound_pots & (1 << ch)) and hasattr(_engine, "sync_pot_local") \
                 and _engine.sync_pot_local(target, p):
             pass
@@ -1532,9 +1536,13 @@ def _poll_body(tick):
     # instrument engine is loaded so menu knobs work from Browser / Settings too.
     if _rel_pots:
         _apply_knob_deltas(now)
-    elif _engine is not None and hasattr(_engine, "update_pot"):
+    elif midi.knob_cc or (_engine is not None and hasattr(_engine, "update_pot")):
         for ch, v in surface.knob_changes():
-            if _active_pots is not None and ch not in _active_pots:
+            if not 0 <= ch < 16:
+                continue
+            if midi.knob_cc and not (_menu_knob_mask() & (1 << ch)):
+                midi.knob(ch, _clamp01(v))
+            if not hasattr(_engine, "update_pot") or (_active_pots is not None and ch not in _active_pots):
                 continue
             # Pickup: a freshly loaded patch owns its parameters until the
             # player actually moves this control.
@@ -2154,6 +2162,8 @@ _SETTINGS_ROWS = (
     ("ble_midi_enabled", "toggle", "ble_midi"),
     ("ble_name", "choice", "ble_name"),
     ("ble_status", "info", "ble_status"),
+    ("local_control", "toggle", "local_control"),
+    ("knob_cc", "toggle", "knob_cc"),
     ("pots", "action", "pots"),
     ("pot_debug", "action", "pot_debug"),
     ("calibrate", "action", "calibrate"),
@@ -2218,7 +2228,7 @@ def settings_value_text(key, value):
         return "Русский" if value == "ru" else "English"
     if key == "menu_style":
         return t("view_list") if value == "list" else t("view_grid")
-    if key == "ble_midi_enabled":
+    if key in ("ble_midi_enabled", "local_control", "knob_cc"):
         return t("ble_on") if value else t("ble_off")
     if key == "midi_channel":
         return str(int(value) + 1)
@@ -2266,13 +2276,12 @@ def _settings_step(key, kind, delta):
     else:
         return
     _settings.set(key, new, save=False)
-    # send, so the change is audible without a reboot.
     if key == "locale":
         i18n.locale(new)
-    elif key == "midi_channel":
-        midi.channel(int(new))
-    elif key == "velocity":
-        midi.velocity(int(new))
+    elif key in ("midi_channel", "velocity", "local_control", "knob_cc"):
+        midi.channel(int(_settings.get("midi_channel")))
+        midi.velocity(int(_settings.get("velocity")))
+        midi.configure_controller(_settings.get("local_control"), _settings.get("knob_cc"))
     elif key == "octave":
         midi.octave_shift(int(new))
     elif key == "ble_midi_enabled":

@@ -34,6 +34,51 @@ _last_cc = {}
 # slot so a future USB-controller mode can listen too.
 _forwarders = []
 
+_local = True
+knob_cc = False
+_knob_values = [-1] * 16
+
+
+def configure_controller(local, knobs):
+    global _local, knob_cc
+    _local = bool(local)
+    knob_cc = bool(knobs)
+    tulip.cynthia_keyboard(_channel, _velocity, _local)
+    for i in range(16):
+        _knob_values[i] = -1
+
+
+def knob(index, position):
+    value = int(position * 127 + 0.5)
+    if _knob_values[index] == value:
+        return
+    _knob_values[index] = value
+    status = 0xb0 | _channel
+    tulip.cynthia_usb_midi(status, 16 + index, value)
+    if _forwarders:
+        _forward((status, 16 + index, value))
+
+
+def _forward(msg):
+    for fn in _forwarders:
+        try:
+            fn(msg)
+        except Exception:
+            # An optional radio forwarder must never stop the input poll.
+            pass
+
+
+def _joystick():
+    # Only physical controls go to USB. Never retransmit incoming BLE/USB
+    # packets, sequencer playback or synth-generated controller messages.
+    tulip.cynthia_usb_midi(_buf[0], _buf[1], _buf[2])
+    if _local:
+        # The lead synth stays on channel 1 regardless of the DAW channel.
+        tulip.midi_local(bytes((_buf[0] & 0xf0, _buf[1], _buf[2])))
+    if _forwarders:
+        _forward(tuple(_buf))
+
+
 _channel = 0        # MIDI channel index (0 = ch 1)
 _velocity = 100     # fixed note-on velocity (no velocity sensing)
 _base_note = 48     # C3; 28 keys -> notes 48..75
@@ -112,20 +157,12 @@ def inject(data=None, n=None, dedupe=False):
         # Forward AFTER local send so a slow/absent BLE link cannot delay the
         # synth, and only for messages that actually changed (when deduped).
         if _forwarders:
-            for _fn in _forwarders:
-                try:
-                    _fn(msg)
-                except Exception:
-                    pass
+            _forward(msg)
     else:
         tulip.midi_local(data)
         if _forwarders:
             _t = tuple(data[:3]) if len(data) >= 3 else tuple(data)
-            for _fn in _forwarders:
-                try:
-                    _fn(_t)
-                except Exception:
-                    pass
+            _forward(_t)
 
 def note_on(key, vel=None, ch=None):
     """Key index (0-based from the keyboard's lowest key) -> MIDI note-on."""
@@ -212,7 +249,7 @@ def pitch_bend(value, ch=None):
     _buf[0] = 0xE0 | (ch & 0x0F)
     _buf[1] = v & 0x7F
     _buf[2] = (v >> 7) & 0x7F
-    inject()
+    _joystick()
 
 
 def cc(controller, value, ch=None):
@@ -228,7 +265,10 @@ def cc(controller, value, ch=None):
     _buf[0] = 0xB0 | (ch & 0x0F)
     _buf[1] = c
     _buf[2] = v
-    inject()
+    if c == 1:
+        _joystick()
+    else:
+        inject()
 
 def program_change(program, ch=None):
     """Patch navigation rides MIDI too (§12): emit Program Change so it goes

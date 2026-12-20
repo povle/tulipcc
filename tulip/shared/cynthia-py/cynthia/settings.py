@@ -29,6 +29,8 @@ DEFAULTS = {
     "locale": "en",
     "midi_channel": 0,
     "velocity": 100,
+    "local_control": True,
+    "knob_cc": False,
     "octave": 0,
     # On by default: CYNTHIA is meant to be visible to a phone/DAW out of the
     # box, and "I don't see Bluetooth" is the failure mode when it defaults off
@@ -127,6 +129,7 @@ def apply_to_runtime():
     try:
         midi.channel(int(get("midi_channel")))
         midi.velocity(int(get("velocity")))
+        midi.configure_controller(get("local_control"), get("knob_cc"))
         midi.octave_shift(int(get("octave")))
     except (ValueError, TypeError):
         pass
